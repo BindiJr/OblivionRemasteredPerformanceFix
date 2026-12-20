@@ -197,6 +197,24 @@ void* Hook(uint8_t* self, void* graphBuilder, void* shaderMap)
     const uint64_t t0 = NowUs();
     bool promoted = false;
     int32_t origMaxSize = 0, gameZFirst = 0;
+    struct RestoreMaxSize {
+        uint8_t* target = nullptr;
+        int32_t saved = 0;
+        RestoreMaxSize() = default;
+        RestoreMaxSize(const RestoreMaxSize&) = delete;
+        RestoreMaxSize& operator=(const RestoreMaxSize&) = delete;
+        void Arm(uint8_t* p, int32_t v) {
+            target = p;
+            saved = v;
+        }
+        void Restore() {
+            if (target) {
+                memcpy(target, &saved, 4);
+                target = nullptr;
+            }
+        }
+        ~RestoreMaxSize() { Restore(); }
+    } restoreMaxSize;
     if (!tex && g_startPeak.load(std::memory_order_relaxed) && g_startPeakAllowed.load(std::memory_order_relaxed) &&
         g_mode.load(std::memory_order_relaxed) == 1 && g.blockBricks && xy > 0 && g_loadingFn() == 1) {
         const int32_t blockBricks = *g.blockBricks;
@@ -209,13 +227,14 @@ void* Hook(uint8_t* self, void* graphBuilder, void* shaderMap)
             const int32_t targetMaxSize = static_cast<int32_t>(num / blockBricks);
             if (targetMaxSize > origMaxSize && DfAtlasGameZ(targetMaxSize, blockBricks, xy, maxZ) == peakZ) {
                 memcpy(self + kMaxSize, &targetMaxSize, 4);
+                restoreMaxSize.Arm(self + kMaxSize, origMaxSize);
                 promoted = true;
                 s_startPeakHits.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
     void* const r = g_original(self, graphBuilder, shaderMap);
-    if (promoted) memcpy(self + kMaxSize, &origMaxSize, 4);
+    restoreMaxSize.Restore();
     const uint64_t us = NowUs() - t0;
     void* const tex1 = self ? *reinterpret_cast<void**>(self + kTexture) : nullptr;
     if (tex1 != tex) {
@@ -255,7 +274,7 @@ bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode)
     memcpy(region + 32, jmpAbs, sizeof jmpAbs);
     memcpy(region + 38, &hook, sizeof hook);
     DWORD old;
-    VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old);
+    if (!VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old)) return false;
     FlushInstructionCache(GetCurrentProcess(), region, 64);
     const int64_t rel = (region + 32) - (fn + 5);
     if (rel != static_cast<int32_t>(rel)) return false;
