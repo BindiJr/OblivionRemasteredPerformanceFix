@@ -68,13 +68,14 @@ param(
     [double]$MaxSessionMin = 60,                         # -Session auto restarts a game older than this (UE4SS's Lua bindings add ~1 GB/h in a busy session; fps itself did not drift in 105 min, 2026-10-06)
     [double]$IdleCloseMin = 20,                          # a parked game is closed (saves and config restored) after this long without a run; 0 = never
     [double]$OtherCoresWarn = 8,                         # warn when other processes used this many cores over any ~1 s of a scene (a parallel build: ~9-10.5; quiet PC with the harness: 3-6.5; 2026-10-26)
-    [string[]]$Stacks,                                   # thread names to stack-sample during door transitions, flights and walks (for Analyze-Hitch.ps1); perturbs timing; wildcards work ('*Worker*')
+    [string[]]$Stacks,                                   # thread names to stack-sample during static scenes, door transitions, flights and walks; perturbs timing; wildcards work ('*Worker*')
     [ValidateSet('dbghelp', 'fast')][string]$StackSampler = 'dbghelp',   # fast: FastSampler.cs, ~30 us per thread sample (all workers at a few hundred Hz); dbghelp: the old ~1 ms sampler
     [double]$StackIntervalMs = 2,                        # -StackSampler fast: one sweep over all sampled threads every n ms
     [int]$LegShots = 0,                                  # door legs: also capture the window every n ms (shots\<scene>-<leg>\<ms after activation>.png): what the player sees during a transition; perturbs timing a little
     [switch]$Force,                                      # ignore the "game in use" check; may restart a game the benchmark did not start
     [switch]$Visible,                                    # let Steam and the game come to the front as usual (default: the game window stays off-screen, never takes the focus, no taskbar button; Steam's launch dialog is hidden)
     [switch]$Audible,                                    # keep the game's sound (default: muted in the volume mixer during runs; un-muted before the benchmark closes it)
+    [switch]$CpuOnlyCapture,                             # PresentMon without display/GPU tracking, e.g. for hidden stack traces
     [double]$LogoHold = 0,                               # lab (2026-11-16, bootstutter): the logo videos / title screen play on their own for this many seconds after the game process started, before the runner's first 'menu' step skips them (0 = skip at once, as always)
     [switch]$Watch,                                      # to watch a run: -Visible -Audible and, unless -Profile is given, profile "own" (your settings as they are)
     [switch]$Record,                                     # promo: record each flight scene with OBS (tools\Obs.ps1, docs\promo-video.md) into <run>\video\: from the hover in black to after the fade-out
@@ -95,6 +96,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 . (Join-Path $PSScriptRoot 'BenchBridge.ps1')
+. (Join-Path $PSScriptRoot 'Measure-BenchCapture.ps1')
 if ($Record) { . (Join-Path $PSScriptRoot 'Obs.ps1') }
 
 $root = Split-Path $PSScriptRoot
@@ -967,11 +969,12 @@ function Get-CsvLength([string]$path) { if (Test-Path -LiteralPath $path) { (Get
    Returns the PresentMon process, or $null if no frames come. #>
 function Start-FrameCapture($game, [string]$csv) {
     $script:frameCaptureCpuOnly = $false
-    # -Record: CPU-side from the start. Display tracking needs DWM to compose the off-screen window's frames; while the
+    $script:captureAttempt = 1
+    # -Record or -CpuOnlyCapture: CPU-side from the start. Display tracking needs DWM to compose the off-screen window's frames; while the
     # PC's screen is static it does not, the game's presents pile up unfinished, PresentMon's buffer overflows and whole
     # stretches of frames are lost (2026-10-11 promo-stock-1-r2: a 17.8 s hole in a take whose video moved on). The
     # takes only need frame times.
-    $cpuOnly = [bool]$Record
+    $cpuOnly = $CpuOnlyCapture -or $Record
     for ($try = 1; $try -le 2; $try++) {
         if (-not (Get-CimInstance Win32_Process -Filter "Name='powershell.exe' or Name='pwsh.exe'" | Where-Object { $_.CommandLine -match 'Record-Session|Profile-Oblivion' })) {
             # sessions of our own tools: Record-Session, this runner, lab LiveAB (uecvars) and frozen windows (drift)
@@ -990,7 +993,7 @@ function Start-FrameCapture($game, [string]$csv) {
         $sw = [Diagnostics.Stopwatch]::StartNew()
         while ($sw.Elapsed.TotalSeconds -lt 15) {      # 8 s was sometimes too short (2026-10-09)
             Wait-Game 0.5
-            if ((Get-CsvLength $csv) -gt 2000) { $script:frameCaptureCpuOnly = $cpuOnly; return $pm }        # header plus a few frames
+            if ((Get-CsvLength $csv) -gt 2000) { $script:frameCaptureCpuOnly = $cpuOnly; $script:captureAttempt = $try; return $pm }        # header plus a few frames
             if ($pm.HasExited) { break }
         }
         # what PresentMon said (its usual "requires elevated privilege" warning left out)
@@ -1003,7 +1006,7 @@ function Start-FrameCapture($game, [string]$csv) {
             try {
                 $diag = & (Join-Path $PSScriptRoot 'Diagnose-PresentMon.ps1') -ProcessId $game.Id -OutDir "$csv.diag-$try"
                 Step "PresentMon diagnosis: $($diag.verdict)"
-                $cpuOnly = $diag.cpuOnlyFrames -gt 0 -and $diag.displayTrackedGameFrames -eq 0
+                $cpuOnly = $CpuOnlyCapture -or $Record -or ($diag.cpuOnlyFrames -gt 0 -and $diag.displayTrackedGameFrames -eq 0)
             } catch { Step "PresentMon diagnosis failed: $_" }
             if ($env:OBLV_BENCH_PM_TEST -eq 'cpuonly') { $cpuOnly = $true }
             if ($cpuOnly) { Step 'PresentMon: next try records CPU-side only (frame times and CPU busy; no GPU busy)' }
@@ -1066,8 +1069,8 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
     function Set-CpuOnlyNote {
         if ($pm -and $script:frameCaptureCpuOnly) {
             $session.frameCapture = 'cpu-only'
-            $why = if ($Record) { 'chosen for -Record' } else { 'its frames never showed as displayed' }
-            Warn "PresentMon records this pass CPU-side only ($why): fps, frame times and CPU busy are valid, GPU busy and the GPU-bound share are not measured"
+            $why = if ($CpuOnlyCapture) { 'requested for diagnostics' } elseif ($Record) { 'chosen for -Record' } else { 'its frames never showed as displayed' }
+            Warn "PresentMon records this pass CPU-side only ($why). GPU busy and the GPU-bound share are not measured."
         }
     }
     $script:launchMs = $null
@@ -1732,16 +1735,35 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
                             Wait-Game 2; $r = Send-Bench "aim $aim front" -NoThrow; if ($r) { Step "  $r" }
                             Wait-Game 1.5; $r = Send-Bench "aim $aim" -NoThrow; if ($r) { Step "  $r" }
                         }
+                        $measure = [double](Opt $scene 'measure' $scn.defaults.measure)
+                        $stackProc = $null
+                        if ($Stacks) {
+                            # Attach during settling so the sampler covers the whole static interval.
+                            $settle = [math]::Max(5.0, $settle)
+                            $stackPrefix = Join-Path $runDir ('stacks\' + $scene.id)
+                            $stackProc = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                                "`"$(Join-Path $PSScriptRoot 'Sample-Timeline.ps1')`"", '-OutPrefix', "`"$stackPrefix`"", '-Seconds', ($settle + $measure + 2), '-Threads', "`"$($Stacks -join ',')`"", '-Sampler', $StackSampler, '-IntervalMs', $StackIntervalMs)
+                        }
                         Wait-Game $settle
+                        $tickStart = Get-BenchFrameSample
                         $t0 = Get-QpcMs
-                        Wait-Game ([double](Opt $scene 'measure' $scn.defaults.measure))
+                        Wait-Game $measure
                         $t1 = Get-QpcMs
+                        $tickEnd = Get-BenchFrameSample
                         if ($aim) {   # characters walk about: stand in front of it again, then look at its head
                             $r = Send-Bench "aim $aim front" -NoThrow; if ($r) { Step "  $r" }
                             Wait-Game 1.5; $r = Send-Bench "aim $aim" -NoThrow; if ($r) { Step "  $r" }; Wait-Game 0.5
                         }
                         $endState = Get-BenchState
-                        Add-Segment @{ id = $scene.id; type = 'static'; t0 = $t0; t1 = $t1; shot = Save-Shot $scene.id; state = $endState; aiHeld = $aiHeld }
+                        Add-Segment @{ id = $scene.id; type = 'static'; t0 = $t0; t1 = $t1; shot = Save-Shot $scene.id; state = $endState; aiHeld = $aiHeld; tickStart = $tickStart; tickEnd = $tickEnd }
+                        if ($stackProc) {
+                            if (!$stackProc.WaitForExit(30000)) {
+                                $stackProc.Kill()
+                                Warn "$($scene.id): the static stack sampler did not finish"
+                            } elseif ($stackProc.ExitCode -ne 0 -or !(Test-Path -LiteralPath "$stackPrefix-timeline.csv") -or !(Test-Path -LiteralPath "$stackPrefix-stacks.txt")) {
+                                Warn "$($scene.id): missing or incomplete static stack sample"
+                            }
+                        }
                         # A menu or a conversation (e.g. a forced greeting) pauses much of the world: such a scene measured the menu
                         if ($endState -and ($endState.menu -eq '1' -or $endState.frozen -eq '1')) {
                             Warn "$($scene.id): a menu or conversation was open at the end of the scene (menu=$($endState.menu) frozen=$($endState.frozen)): its numbers measure the paused world, not the scene (see the shot)"
@@ -2064,6 +2086,9 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
     # ---- analysis
     if ($sampler -and (Test-Path $framesCsv) -and $session.segments.Count) {
         $log = [OblvBench.FrameLog]::Load($framesCsv)
+        $session.captureAttempt = $script:captureAttempt
+        $loss = Get-PresentLoss $framesCsv $session.captureAttempt
+        if ($loss) { Warn "PresentMon lost events in capture $tag ($loss reported). All scene timings in this file are invalid." }
         $sampler.WriteTimeline((Join-Path $runDir "$tag-threads.csv"), $session.segments[0].t0)
         $results = foreach ($seg in $session.segments) {
             # the measured window: a fading flight's m0..m1 (fades left out), else the whole scene. t0/t1 (t0Ms/t1Ms in
@@ -2113,7 +2138,7 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
             $all = [ordered]@{}
             if ($f.Frames) { foreach ($u in $use) { $v = $u.CpuMs / $f.Frames; if ($v -ge 0.05) { $all[$u.Name] = Rnd $v 2 } } }
             $r.allThreads = $all
-            if (-not $f.Frames) { Warn "$($seg.id): no frames in the measured time (game frozen?): the numbers of this scene are void" }
+            if (-not $f.Frames) { Warn "$($seg.id): no frames in the measured time. Check capture coverage before diagnosing a freeze." }
             if ($r.otherCoresMax -ge $OtherCoresWarn) { Warn "$($seg.id): other processes used up to $($r.otherCoresMax) cores (mean $($r.otherCores)) during the measured time (a build or another busy program on this PC competes with the game: longer frames, jitter bursts; perf-threads.csv column OtherCores says when): not comparable" }
             if ($null -ne $r.notForegroundPct -and $r.notForegroundPct -gt 2) { Warn "$($seg.id): the game was not the foreground window for $($r.notForegroundPct)% of the measured time (another window was in front; the game then turns frame generation off): not comparable" }
             if ($seg.type -eq 'door') {
@@ -2131,6 +2156,12 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
                 $sampler.WriteWindow(($plot -replace '\.png$', '-threads.csv'), $seg.t0, $seg.t1, 10)
             }
             if ($seg.events) { $r.events = @($seg.events) }
+            $r.captureCheck = Measure-BenchWindow $log $r $loss $seg.tickStart $seg.tickEnd
+            $check = $r.captureCheck
+            if ($check.status -eq 'invalid' -and !$loss) { Warn "$($seg.id): invalid timing data ($($check.reason))" }
+            if ($check.status -in 'suspect','multiple') {
+                Warn "$($seg.id): $($check.reason). Per-present timings cannot be treated as per-game-frame costs."
+            }
             if ($seg.cond) { $r.cond = $seg.cond }
             if ($seg.aiHeld) { $r.aiHeld = $true }
             if ($seg.video) { $r.video = $seg.video }
@@ -2141,7 +2172,7 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
         $session.scenes = @($results)
         $fgExpected = (Opt $prof 'upscaler' 'fsr') -eq 'fsr' -and [int](Opt $prof 'fg' 0)
         $fgSeen = @($results | Where-Object { $_.frameGen }).Count
-        if ($fgExpected -and $fgSeen -lt @($results).Count) { Warn "profile $Profile has frame generation on, but it ran in only $fgSeen of $(@($results).Count) scenes" }
+        if ($fgExpected -and $fgSeen -lt @($results).Count) { Warn "FG requested. AMD worker threads confirmed it in $fgSeen of $(@($results).Count) scenes. Other providers can go undetected. Check the independent game tick counts." }
         if (-not $fgExpected -and $fgSeen -and -not (Test-OwnProfile $prof)) { Warn "frame generation ran in $fgSeen scene(s) although profile $Profile has it off: those fps include generated frames" }
     }
     elseif ($session.segments.Count) { Warn "no frame log ($tag-frames.csv): $($session.segments.Count) measured segment(s) could not be analysed" }
@@ -2195,6 +2226,7 @@ function Invoke-Pass([string]$kind, [string]$runDir, [object[]]$sceneList, [stri
 # ---------------------------------------------------------------- report
 
 function Get-Limiter($s) {
+    if ($null -eq $s.gpuBoundPct -or $s.captureCheck.status -in 'invalid','multiple','suspect') { return 'unchecked' }
     if ($s.gpuBoundPct -ge 50) { return 'GPU' }
     $best = 'GameThread'
     foreach ($n in 'RenderThread', 'RHIThread') { if ($s.threads[$n].pct -gt $s.threads[$best].pct) { $best = $n } }
@@ -2216,22 +2248,30 @@ function Write-Report($result, [string]$runDir) {
     $perf = $result.sessions | Where-Object { $_.kind -eq 'perf' }
     if ($perf -and $perf.scenes) {
         $md.Add('## Scenes'); $md.Add('')
-        $md.Add('static = standing still; fly and walk = moving through the world (streaming shows up as hitches); a flight that fades in or out from black is measured without its fades. ms columns are CPU time per frame on that thread. FG = frame generation ran (fps include generated frames).'); $md.Add('')
-        $md.Add('| Scene | type | fps | 1% low | worst ms | hitches | hitch ms | Game ms | Render ms | RHI ms | GPU ms | limited by | IO MB/s | plot |')
-        $md.Add('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
+        $md.Add('static = standing still; fly and walk = moving through the world (streaming shows up as hitches); a flight that fades in or out from black is measured without its fades. FPS counts presents. Thread and GPU times are per present. FG marks AMD worker detection only. Game Hz uses independent route counts or a slightly wider sample around a static scene. A blank means unavailable.'); $md.Add('')
+        $md.Add('| Scene | type | FPS | Game Hz | Check | 1% low | worst ms | hitches | hitch ms | Game ms | Render ms | RHI ms | GPU ms | limited by | IO MB/s | plot |')
+        $md.Add('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
         foreach ($s in $perf.scenes | Where-Object { $_.type -ne 'door' }) {
             $plot = if ($s.plot) { "[plot]($($s.plot))" } else { '' }
+            if ($s.captureCheck.status -eq 'invalid') {
+                $md.Add("| $($s.id) | $($s.type) | | $($s.captureCheck.gameHz) | **invalid** | | | | | | | | | | | $plot |")
+                continue
+            }
             $fg = if ($s.frameGen) { ' (FG)' } else { '' }
             $held = if ($s.aiHeld) { ' (AI held: not a measurement)' } else { '' }
-            $md.Add("| $($s.id) | $($s.type)$held | $($s.fps)$fg | $($s.low1) | $($s.worstMs) | $($s.hitches) | $($s.hitchMs) | $($s.threads.GameThread.msPerFrame) | $($s.threads.RenderThread.msPerFrame) | $($s.threads.RHIThread.msPerFrame) | $($s.gpuBusyMs) | $(Get-Limiter $s) | $($s.ioReadMBps) | $plot |")
+            $md.Add("| $($s.id) | $($s.type)$held | $($s.fps)$fg | $($s.captureCheck.gameHz) | $($s.captureCheck.status) | $($s.low1) | $($s.worstMs) | $($s.hitches) | $($s.hitchMs) | $($s.threads.GameThread.msPerFrame) | $($s.threads.RenderThread.msPerFrame) | $($s.threads.RHIThread.msPerFrame) | $($s.gpuBusyMs) | $(Get-Limiter $s) | $($s.ioReadMBps) | $plot |")
         }
         $doors = @($perf.scenes | Where-Object { $_.type -eq 'door' })
         if ($doors.Count) {
             $md.Add(''); $md.Add('## Door transitions'); $md.Add('')
-            $md.Add('Stall = longest time without a new frame. "After" columns cover the seconds after arriving.'); $md.Add('')
+            $md.Add('Stall = longest gap between frames. "After" starts when the benchmark detects the player at the destination. The loading screen may still be up.'); $md.Add('')
             $md.Add('| Transition | arrive s | stall ms | frames >100 ms | after: fps | after: 1% low | after: hitches | after: hitch ms | after: worst ms | plot |')
             $md.Add('|---|---|---|---|---|---|---|---|---|---|')
             foreach ($s in $doors) {
+                if ($s.captureCheck.status -eq 'invalid') {
+                    $md.Add("| $($s.id) | $($s.arriveSec) | **invalid** | | | | | | | |")
+                    continue
+                }
                 $md.Add("| $($s.id) | $($s.arriveSec) | $($s.longestGapMs) | $($s.over100) | $($s.afterFps) | $($s.afterLow1) | $($s.afterHitches) | $($s.afterHitchMs) | $($s.afterWorstMs) | [plot]($($s.plot)) |")
             }
         }
@@ -2482,6 +2522,8 @@ for ($run = 1; $run -le $Runs; $run++) {
             if ($s.deadline -or $s.needsUser) { break }
         }
         $result.sessions = $sessions
+        $bad = @($sessions | Where-Object { $_.kind -eq 'perf' } | ForEach-Object { $_.scenes } | Where-Object { $_.captureCheck.status -in 'invalid','suspect','multiple' })
+        if ($bad.Count) { $result.comparable = $false; $result.invalidCaptures = @($bad | ForEach-Object { $_.id }) }
         $result.restarts = $script:restartCount
         Write-WatchNotes
         if ($script:watchNotes.Count) { $result.watch = @($script:watchNotes) }   # the watchdog's notes (absent when none)
@@ -2513,7 +2555,7 @@ for ($run = 1; $run -le $Runs; $run++) {
         $measured = ($sessions | ForEach-Object { @($_.scenes | Where-Object { $_ }).Count + @($_.visual | Where-Object { $_ }).Count } | Measure-Object -Sum).Sum
         $failedScenes = @($sessions | ForEach-Object { $_.warnings } | Where-Object { $_ -match '^(scene \S+ (failed|skipped)|gave up)|: no frames in the measured time' }).Count
         $stopped = @($sessions | Where-Object { $_.error }).Count
-        $outcome = if (-not $measured) { 'failed' } elseif ($failedScenes -or $stopped -or $sessions.Count -lt $passes.Count) { 'partial' } else { 'ok' }
+        $outcome = if (-not $measured) { 'failed' } elseif ($bad.Count -or $failedScenes -or $stopped -or $sessions.Count -lt $passes.Count) { 'partial' } else { 'ok' }
         # a restart inside the run (2026-10-20): the scenes after it ran in a new game process (cold caches, shader and
         # PSO state, another world): such a run is not comparable with runs that had none
         if ($script:restartCount -gt 0) {
@@ -2569,7 +2611,7 @@ for ($run = 1; $run -le $Runs; $run++) {
         $nWarn = if ($result) { @($result.sessions | ForEach-Object { $_.warnings } | Where-Object { $_ }).Count } else { 0 }
         Set-BenchStatus @{ state = 'done'; outcome = $outcome; game = $gameLeft; warnings = $nWarn; finished = (Get-Date).ToString('s'); scene = $null; message = "finished: $outcome" }
         if ($outcome -ne 'ok') { $exitCode = [math]::Max($exitCode, $(if ($outcome -eq 'partial') { 1 } else { 2 })) }
-        Write-Host ("BENCH-RESULT {0} {1} dir={2} warnings={3} restarts={4} game={5}{6}" -f $outcome, $runLabel, $runDir, $nWarn, $script:restartCount, $gameLeft, $(if ($script:restartCount -gt 0) { ' comparable=no' } else { '' }))
+        Write-Host ("BENCH-RESULT {0} {1} dir={2} warnings={3} restarts={4} game={5}{6}" -f $outcome, $runLabel, $runDir, $nWarn, $script:restartCount, $gameLeft, $(if ($script:restartCount -gt 0 -or $result.invalidCaptures) { ' comparable=no' } else { '' }))
     }
 }
 # for an on-screen run's guard (Runner-Guard -Visible): this runner reached its normal end

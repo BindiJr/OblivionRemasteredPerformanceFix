@@ -9,6 +9,57 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+- Added `LumenMathAvx2` (experimental, `0` by default, start-up only). Replaces the four `FMatrix44d::operator*` and
+  `FBox3f::TransformBy` calls inside `UpdateLumenScenePrimitives` with bit-identical pure-AVX2 implementations (no FMA,
+  runtime CPUID/OSXSAVE/XGETBV gated). Mode `2` logs call counts (~7.0M/run in Cheydinhal).
+- Added `LumenAddFast` (experimental, `0` by default, start-up only). Replaces the per-instance add loop in
+  `UpdateLumenScenePrimitives` (`exe+0x1F978A3..0x1F97E7E`) with a batched span-allocator + fused pure-AVX2 transform
+  loop (6.92M instances in `169.0 ms`, `24.4 ns/instance`). Bit-identical, same group indices and order; mode `2` logs
+  batch stats.
+- Added `LumenCardsFast` (experimental, `0` by default, start-up only). Replaces the per-instance 4-byte `memcpy`
+  mapping loop (`exe+0x1F42820`, ~6.78M calls/run in Cheydinhal) with direct integer stores and hoisted pointers, and
+  SSE-packs the 32-byte primitive-group upload loop (`exe+0x1F41EF0`, ~7.55M items/run). Bit-identical; runs on
+  `LumenCardsNarrow` fallbacks without altering `LumenCardsNarrow`. Mode `2` logs call/item counts.
+- Added `LumenBufferKeep` v2 (experimental, `0` by default, start-up only). Tracks session peak capacities for
+  `Lumen.PrimitiveGroup`, `Lumen.MeshCards`, `Lumen.Heightfield`, and `Lumen.SceneInstanceIndexToMeshCardsIndexBuffer`
+  across door resets (`*outBuf == nullptr`) under `MemoryRelief` gating. Cut non-`Heightfield` resizes from `79` (v1) to
+  `16` (`0` in min 4 for `PrimitiveGroup`/`InstanceToMeshCards`, `0` in mins 2–4 for `MeshCards`); `loadFades(7)`
+  `275.3 -> 252.5 ms` ON mean (`lbuf-20261219-174404`, `reversed_ts=0`, visuals `same` `SSIM 0.9886 / 0.9984`).
+- Added `DfAtlasStartPeak` (experimental, `0` by default, `src/render/df_atlas_keep.cpp`). Starts a recreated
+  loading-screen mesh distance-field brick atlas (`!tex`, `gameZ >= 2`, `Dedicated` + `>= 2 GiB` spare VRAM) directly at
+  the session's largest power-of-two `Z` and restores `MaxSize` immediately afterward. Eliminated the `16 -> 32 -> 64 ->
+  128 -> 256 MB` resize ladder after the first exterior load: `DistanceFields.DistanceFieldBrickTexture` misses dropped
+  `36 / 125.0 ms` -> `11 / 20.2-26.1 ms` (**−83.8%**), `kept` rose from `0` to `4,652 / 4,678` frames, longest resize
+  dropped from `43-92 ms` to `7.0 ms`, `west-road-noon` 1% low `64.9 -> 80.4 FPS` (+23.9%), and `chapel-square-noon`
+  worst `34.3 -> 17.6 ms` (−48.8%) for `+0.14-0.23 GB` private memory (`dfatlas-20261219-195132`, `reversed_ts=0`,
+  visuals `same` `SSIM 0.9881 / 0.9987`).
+- Extended `LoadingShadowPoolKeep` with mode `2` (experimental, `0` by default): raises the held shadow page pool expiry
+  timeout from `5 s` to `15 s` so long exterior loads (`fade 9`, `30.16 ms`) do not drop it before fade-in.
+- Extended `DoorDiag` with `[doordiag] rdg-pool` miss/slow logging at RDG's direct `FindFreeElement` call
+  (`exe+0x26AFAAE -> exe+0x26DC1E0`), closing the blind spot that hid `44/57` `CreateCommittedResource` fade-in samples.
+- Verified door-transition fade-in stack on Cheydinhal (`profile small`, all opt-in keys still default `0`): combining
+  `LoadingShadowPoolKeep=1`, `r.bFlushRenderTargetsOnWorldCleanup=0` + `r.RenderTargetPoolMin=2048` (stock UE5 CVars;
+  `3072` tested and ruled out), `TransientHeapKeepMB=512` (46–47 `CreateHeap` waits saved, 0 evicted; `CreateHeap`
+  samples `41 -> 0`), `LumenMathAvx2=1`, `LumenAddFast=1`, and `LumenCardsFast=1` cut 7-fade loading-state `sync_ms`
+  from `485.6 ms` (mean `69.4 ms`) to `251.0 ms` (mean `35.9 ms`, **−48.3%**), with `WaitLumenSceneTask` `78 -> 3` and
+  `UpdateLumenMeshCards` self/copy `44 -> 0`. Frozen visual checks passed (`SSIM 0.9907 / 0.9987`).
+
+- Added `LoadingShadowPoolKeep` (experimental, off by default). It keeps one physical shadow page texture
+  through loading previews so the engine can reuse it at fade-in. It can cost up to 512 MiB of extra video
+  memory during loading. The benchmark records shadow setup time and whether the texture address matched.
+
+- Added `GpuSceneAvoidPeakShrink` (experimental, off by default). It avoids growing the instance buffer to a size
+  that the same request would immediately shrink. Existing video memory limits and the instance floor still apply.
+- Added a Cheydinhal fade trace that aligns the game thread's frame timers with texture streaming and call stacks.
+
+- Added an opt-in loading-screen experiment (`CollisionPrepareEarly=0` by default). It gives the existing zero-time
+  physics hand-off a head start on frozen transitions once the destination has streamed in. Performance and visual
+  equivalence still need in-game checks.
+- Benchmark reports now distinguish game ticks from presents where an independent count is available. Lost events,
+  incomplete capture windows and suspicious present counts exclude affected scenes from timing comparisons.
+
 ## 2.0.2
 2026-12-18. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
 

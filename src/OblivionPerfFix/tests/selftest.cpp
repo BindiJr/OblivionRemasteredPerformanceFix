@@ -634,6 +634,10 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_filereads.h"     // ParallelFileReads: the reader on the mapped exe, the replacement against stand-ins and a real file
 #include "selftest_lumennarrow.h"   // LumenCardsNarrow: sites, refusal, stub, unwind, the decision with fakes (lab: the proof)
 #include "selftest_lumenscan.h"    // LumenScanCull: sites, the call-site stub, the cull against the game's own scan body on fakes
+#include "selftest_lumenmath.h"    // LumenMathAvx2: 4 call sites + prologues, bit-identical parity against mapped exe
+#include "selftest_lumenadd.h"     // LumenAddFast: loop entry/exit/alloc + fused AVX2 instance box parity
+#include "selftest_lumencards.h"   // LumenCardsFast: mapping + primitive-group loops + SSE pack parity
+#include "selftest_lumenbuf.h"     // LumenBufferKeep: 4 resize call sites + keep/grow/relief logic
 #include "selftest_waterinfo_skip.h"  // WaterInfoSkip: layout reads on the mapped exe, the same-input decision with fakes
 #include "selftest_waterspread.h"     // WaterInfoSpread: sites + shared zone layout on the mapped exe, the defer / merge logic with fakes
 #include "selftest_mapspread.h"       // MapPopupSpread: sites by pattern on the mapped exe, the keep / drop / reuse logic with fakes
@@ -3063,6 +3067,50 @@ int wmain(int argc, wchar_t** argv)
             Check(dispatches == 0 && fades == 1, "collision: switched off -> fade-in as before, nothing dispatched");
             SetCollisionPrepareEnabled(true);
             Check(CollisionPrepareEnabled(), "collision: switched on");
+            reset(false);
+            Check(TryEarlyCollision(lcd, world) && dispatches == 1 && refs() == 2 && dispatchedDt == 0.0 &&
+                      copies == 0 && fades == 0 && lcd[0x200] == 1,
+                  "CollisionPrepareEarly: zero-time dispatch holds one reference, no copy, fade or unfreeze");
+            Check(!TryEarlyCollision(lcd, world) && dispatches == 1, "CollisionPrepareEarly: no second flush");
+            ev[0] = 1ull << 26;
+            exec(&d);
+            Check(dispatches == 1 && fades == 1 && copies == 1 && refs() == 1 && copiedScene == scene,
+                  "CollisionPrepareEarly: adopt and copy only at the original fade");
+            reset(false);
+            Check(TryEarlyCollision(lcd, world) && execSafe(&d) && copies == 0 && dispatches == 1 && refs() == 1,
+                  "CollisionPrepareEarly: unfinished at fade, no wait or redispatch");
+            reset();
+            TryEarlyCollision(lcd, world);
+            *reinterpret_cast<void**>(world + 0x228) = nullptr;
+            exec(&d);
+            Check(dispatches == 1 && refs() == 1 && copies == 0, "CollisionPrepareEarly: scene gone before fade");
+            reset();
+            TryEarlyCollision(lcd, world);
+            *reinterpret_cast<uint64_t*>(lcd + 0x240) = 0x9876;
+            exec(&d);
+            Check(dispatches == 1 && refs() == 1 && copies == 0, "CollisionPrepareEarly: replaced timer rejects stale event");
+            reset();
+            TryEarlyCollision(lcd, world);
+            CancelEarlyCollision();
+            CancelEarlyCollision();
+            Check(dispatches == 1 && refs() == 1 && copies == 0 && !recycles,
+                  "CollisionPrepareEarly: cancelled screen releases exactly once");
+            reset();
+            TryEarlyCollision(lcd, world);
+            SetCollisionPrepareEnabled(false);
+            exec(&d);
+            Check(dispatches == 1 && refs() == 1 && copies == 0 && fades == 1, "CollisionPrepareEarly: disabled mid-screen");
+            SetCollisionPrepareEnabled(true);
+            reset();
+            *reinterpret_cast<int32_t*>(freeze + 0xB0) = 1;
+            Check(!TryEarlyCollision(lcd, world) && !dispatches, "CollisionPrepareEarly: named freeze blocked");
+            reset();
+            *reinterpret_cast<double*>(solver + 0x210) = 1.0 / 60;
+            Check(!TryEarlyCollision(lcd, world) && !dispatches, "CollisionPrepareEarly: async physics blocked");
+            reset();
+            Check(!TryEarlyCollision(lcd, scene) && !dispatches, "CollisionPrepareEarly: destination world changed");
+            exec(&d);
+            Check(dispatches == 1 && refs() == 1 && copies == 1, "CollisionPrepareEarly: normal fade dispatch still available");
             reset();
             exec(&d);
             Check(dispatches == 1 && dispatchedSolver == solver && dispatchedDt == 0.0 && fades == 1,
@@ -4354,6 +4402,10 @@ int wmain(int argc, wchar_t** argv)
     // LumenScanCull (selftest_lumenscan.h): sites (nothing installed), the stub, and the cull run against the mapped exe's scan body
     // (the proof and an independent stock run as oracles; a forged wrong skip must be caught).
     lscan::Run(game);
+    lmath::Run(game);
+    ladd::Run(game);
+    lcards::Run(game);
+    lbuf::Run(game);
     // RepathParallel (selftest_repath.h): discovery on the mapped exe (nothing installed), the key and hooks with fakes.
     RepathRun(game);
     // Start-up install order (selftest_installorder.h): core/main.cpp's Init installs each dependent key after its prerequisite.

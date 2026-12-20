@@ -2779,7 +2779,6 @@ DWORD WINAPI StThread(void* p)
     a->state.store(2);
     return 0;
 }
-__declspec(noinline) DWORD WINAPI StBlocked(void* p) { return StThread(p); }
 
 int SlotsOf(DWORD tid, int state)
 {
@@ -3184,7 +3183,9 @@ int CrashReportSelfTest(const wchar_t* dir)
     {
         g_rows = static_cast<Row*>(VirtualAlloc(nullptr, sizeof(Row) * kMaxThreads, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         StArg a{CreateEventW(nullptr, TRUE, FALSE, nullptr), {0}, 3};
-        HANDLE th = CreateThread(nullptr, 0, &StBlocked, &a, 0, nullptr);
+        // Sample the function whose unwind entry we check. A wrapper can inline a separate
+        // copy of StThread when the linker does not fold identical functions.
+        HANDLE th = CreateThread(nullptr, 0, &StThread, &a, 0, nullptr);
         for (int i = 0; i < 200 && a.state.load() == 0; ++i) Sleep(5);
         Sleep(50);
         const int threads = TakeAllStacks();

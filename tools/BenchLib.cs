@@ -522,6 +522,16 @@ namespace OblvBench
 
     public sealed class FrameLog
     {
+        // A batch may arrive backwards with zero intervals and two inflated intervals around it.
+        // Check raw QPC order before filtering. Include both bounding presents in the affected span.
+        readonly List<double[]> reversed = new List<double[]>();
+        public bool HasReversedTimes(double start, double end)
+        {
+            foreach (double[] span in reversed)
+                if (span[0] <= end && span[1] >= start) return true;
+            return false;
+        }
+
         public double[] T;       // frame CPU start, QPC ms
         public double[] Ft;      // ms between presents
         public double[] Cpu;     // MsCPUBusy
@@ -536,6 +546,9 @@ namespace OblvBench
 
         public static FrameLog Load(string path)
         {
+            FrameLog log = new FrameLog();
+            double last = double.NegativeInfinity;
+            double[] reversal = null;
             List<double> t = new List<double>(), ft = new List<double>(), cpu = new List<double>(), gpu = new List<double>();
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             using (StreamReader r = new StreamReader(fs))
@@ -552,13 +565,28 @@ namespace OblvBench
                     string[] f = line.Split(',');
                     if (f.Length <= Math.Max(it, ift)) continue;
                     double tt = Num(f[it]), d = Num(f[ift]);
-                    if (double.IsNaN(tt) || double.IsNaN(d) || d <= 0) continue;
+                    if (double.IsNaN(tt)) continue;
+                    if (tt < last)
+                    {
+                        if (reversal == null)
+                        {
+                            reversal = new double[] { t.Count == 0 ? tt : Math.Min(t[t.Count - 1], tt), last };
+                            log.reversed.Add(reversal);
+                        }
+                        reversal[0] = Math.Min(reversal[0], tt);
+                    }
+                    else
+                    {
+                        last = tt;
+                        reversal = null;
+                    }
+                    if (double.IsNaN(d) || d <= 0) continue;
+                    if (reversal != null) reversal[1] = Math.Max(reversal[1], tt + d);
                     t.Add(tt); ft.Add(d);
                     cpu.Add(ic >= 0 && ic < f.Length ? Num(f[ic]) : double.NaN);
                     gpu.Add(ig >= 0 && ig < f.Length ? Num(f[ig]) : double.NaN);
                 }
             }
-            FrameLog log = new FrameLog();
             log.T = t.ToArray(); log.Ft = ft.ToArray(); log.Cpu = cpu.ToArray(); log.Gpu = gpu.ToArray();
             return log;
         }

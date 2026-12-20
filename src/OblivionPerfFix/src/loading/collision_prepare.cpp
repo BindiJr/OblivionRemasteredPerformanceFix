@@ -21,6 +21,10 @@
 // structure the way the end of every physics frame does (CopySolverAccelerationStructure). The freeze, the unfreeze
 // and the fade-in happen exactly when they did before; the first physics step after the unfreeze finds the work done.
 //
+// CollisionPrepareEarly optionally moves only that dispatch to a frozen, streaming-complete frame. Hold the returned
+// event reference until the original fade hook. World, scene and solver pointers are identities, not lifetime pins:
+// read the current objects afresh at fade and never copy from an abandoned transition. There is no wait or second flush.
+//
 // Everything is found by byte patterns, and every offset is read from the game's own code and cross-checked between
 // the functions that use it (for example that the freeze writes the very bit the physics tick setup reads).
 #include "common.h"
@@ -140,6 +144,8 @@ struct Pending {
     uint8_t* solver = nullptr;
     int64_t dispatched = 0;  // QPC after the dispatch returned
     int64_t pushUs = 0;      // game-thread time of the dispatch (the push of the pending changes)
+    uint8_t* earlyOwner = nullptr;  // non-null only between early dispatch and adoption at fade
+    uint64_t timer = 0;
 };
 Pending g_pending;
 
@@ -369,13 +375,39 @@ void SetCollisionPrepareEnabled(bool enabled)
 
 bool CollisionPrepareEnabled() { return g_enabled.load(std::memory_order_relaxed); }
 
-bool PrepareCollisionBegin(void* worldPtr)
+void CancelEarlyCollision()
 {
-    if (!g_enabled.load() || !worldPtr || g_pending.active) return false;
+    if (!g_pending.earlyOwner) return;
+    void* const event = g_pending.event;
+    g_pending = Pending{};
+    ReleaseEvent(event);
+    Log("[collision] early hand-off discarded: transition or physics state changed");
+}
+
+bool PrepareCollisionBegin(void* worldPtr, uint8_t* lcd, uint64_t timer, bool early)
+{
+    if (g_pending.active && (early || !g_pending.earlyOwner)) return false;
+    if (!g_enabled.load() || !worldPtr || !lcd || !timer) {
+        CancelEarlyCollision();
+        return false;
+    }
     uint8_t* const world = static_cast<uint8_t*>(worldPtr);
     uint8_t* scene = nullptr;
     uint8_t* solver = nullptr;
-    switch (Inspect(world, &scene, &solver)) {
+    const Gate gate = Inspect(world, &scene, &solver);
+    if (g_pending.earlyOwner) {
+        const bool same = gate == Gate::Go && world == g_pending.world && scene == g_pending.scene && solver == g_pending.solver;
+        if (same && lcd == g_pending.earlyOwner && timer == g_pending.timer) {
+            g_pending.earlyOwner = nullptr;  // from here the normal fade hook owns the event
+            Log("[collision] early hand-off %.1f ms before fade, %s at fade entry",
+                QpcToUs(Qpc() - g_pending.dispatched) / 1000.0,
+                !g_pending.event ? "no event" : EventComplete(g_pending.event) ? "finished" : "pending");
+            return true;
+        }
+        CancelEarlyCollision();
+        if (same) return false;  // changed timer on the same solver: leave completion to the engine
+    }
+    switch (gate) {
     case Gate::Go: break;
     case Gate::PhysicsOn: g_skipPhysicsOn.fetch_add(1); return false;
     case Gate::NoScene: g_skipNoScene.fetch_add(1); return false;
@@ -392,7 +424,7 @@ bool PrepareCollisionBegin(void* worldPtr)
     void* ev = nullptr;
     g.dispatchFn(solver, &ev, 0.0);  // the engine's flush: push, create particles, update the structures; no step
     const int64_t t1 = Qpc();
-    g_pending = Pending{true, ev, world, scene, solver, t1, QpcToUs(t1 - t0)};
+    g_pending = Pending{true, ev, world, scene, solver, t1, QpcToUs(t1 - t0), early ? lcd : nullptr, timer};
     g_prepared.fetch_add(1);
     AddTime(g_pushUs, g_pushMaxUs, g_pending.pushUs);
     return true;
@@ -400,7 +432,7 @@ bool PrepareCollisionBegin(void* worldPtr)
 
 void PrepareCollisionEnd()
 {
-    if (!g_pending.active) return;
+    if (!g_pending.active || g_pending.earlyOwner) return;
     Pending p = g_pending;
     g_pending = Pending{};
     const int64_t waited = QpcToUs(Qpc() - p.dispatched);

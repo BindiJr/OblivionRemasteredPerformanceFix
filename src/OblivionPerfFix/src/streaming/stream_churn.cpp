@@ -372,6 +372,10 @@ KeptBuffer g_kept[kKeptSlots];
 uint64_t g_keptTick = 0;
 SRWLOCK g_keptLock = SRWLOCK_INIT;
 std::atomic<bool> g_gpuSceneOn{false};
+std::atomic<bool> g_avoidPeakShrink{false};
+std::atomic<int> g_gsKeepFloorMB{0};
+std::atomic<bool> g_gsKeepFloorAllowed{false};
+std::atomic<int64_t> g_gsFloorTestBudgetMB{-1}, g_gsFloorTestUsedMB{0};
 std::atomic<uint64_t> g_gsGrows[kGpuSceneKinds], g_gsShrinks[kGpuSceneKinds], g_gsKept[kGpuSceneKinds];
 std::atomic<uint32_t> g_gsLargest[kGpuSceneKinds];
 std::atomic<uint64_t> g_gsSlotsReused{0};
@@ -383,6 +387,28 @@ double GpuSceneMB(int kind, uint32_t size)
 {
     const double bytes = kind == 0 ? double(size) * 16.0 * reinterpret_cast<StrideFn>(g.gsStrideFn)() : double(size);
     return bytes / (1024.0 * 1024.0);
+}
+
+uint32_t GpuSceneFloorSlots(int kind, uint32_t cap)
+{
+    if (kind != 0 || !g_gsKeepFloorAllowed.load(std::memory_order_relaxed)) return 0;
+    const int floorMB = g_gsKeepFloorMB.load(std::memory_order_relaxed);
+    if (floorMB <= 0 || !g.gsStrideFn) return 0;
+    const uint32_t stride = reinterpret_cast<StrideFn>(g.gsStrideFn)();
+    if (!stride) return 0;
+    const uint64_t bytesPerInst = uint64_t(stride) * 16ull;
+    const uint64_t raw = (uint64_t(floorMB) << 20) / bytesPerInst;
+    if (!raw) return 0;
+    uint32_t pow2 = 1u;
+    while ((uint64_t(pow2) << 1) <= raw && pow2 < (1u << 24)) pow2 <<= 1;
+    return std::min(cap, pow2);
+}
+
+// The growth and shrink paths must agree on whether another identical request can keep a reserve.
+bool KeepReserve(int kind, uint32_t need, uint32_t capacity)
+{
+    return need > capacity / kGpuSceneShrinkDivisor || GpuSceneMB(kind, capacity) < kGpuSceneSmallMB ||
+           BufferFloorHold(kind, need, capacity);
 }
 
 // The size the game gets for this buffer (sizes are the game's powers of two):
@@ -420,6 +446,15 @@ uint32_t GpuSceneKeep(int kind, const void* key, uint32_t need, bool fresh)
         if (fresh || cap == 0 || need > cap) {
             const uint32_t policy = toPeak ? peak : need;
             use = on ? BufferFloorGrow(kind, policy, need) : policy;  // InstanceBufferFloor (render/buffer_floor.cpp): off = no change
+            // At the west gate a 48 MiB request can promote to 192 MiB and fall straight back to 48.
+            // Test after the floor has made its one-time budget decision. Only change the instance reserve,
+            // computed before the engine derives both the buffer size and its shader stride from that value.
+            const bool avoid = kind == 0 && toPeak && use == peak && g_avoidPeakShrink.load(std::memory_order_relaxed) &&
+                               !KeepReserve(kind, need, peak);
+            if (avoid) use = BufferFloorGrow(kind, need, need);
+            if (kind == 0 && toPeak && cap && !fresh && peak >= (1u << 20))
+                Log("[gpuscene] instance reserve: requested %u, peak %u, chosen %u%s", need, peak, use,
+                    avoid ? " (GpuSceneAvoidPeakShrink)" : "");
             if (cap && !fresh) {
                 g_gsGrows[kind].fetch_add(1, std::memory_order_relaxed);
                 if (GpuSceneMB(kind, use) >= kGpuSceneSmallMB)
@@ -430,8 +465,7 @@ uint32_t GpuSceneKeep(int kind, const void* key, uint32_t need, bool fresh)
             }
             slot->capacity = use;
         } else if (need < cap) {
-            if (on && (need > cap / kGpuSceneShrinkDivisor || GpuSceneMB(kind, cap) < kGpuSceneSmallMB
-                       || BufferFloorHold(kind, need, cap))) {  // InstanceBufferFloor: the floor holds while the need is at its threshold
+            if (on && KeepReserve(kind, need, cap)) {
                 use = cap;
                 if (changed) {
                     g_gsKept[kind].fetch_add(1, std::memory_order_relaxed);
@@ -440,11 +474,25 @@ uint32_t GpuSceneKeep(int kind, const void* key, uint32_t need, bool fresh)
                             need, unit, GpuSceneMB(kind, need), cap, GpuSceneMB(kind, cap));
                 }
             } else {
-                slot->capacity = need;
-                g_gsShrinks[kind].fetch_add(1, std::memory_order_relaxed);
-                if (GpuSceneMB(kind, cap) >= kGpuSceneSmallMB)
-                    Log("[gpuscene] %s %u -> %u%s (%.0f -> %.0f MB): shrunk", kGpuSceneNames[kind], cap, need, unit,
-                        GpuSceneMB(kind, cap), GpuSceneMB(kind, need));
+                const uint32_t floorSlots = on ? GpuSceneFloorSlots(kind, cap) : 0;
+                const uint32_t target = std::max(need, floorSlots);
+                if (target >= cap) {
+                    use = cap;
+                    if (changed) {
+                        g_gsKept[kind].fetch_add(1, std::memory_order_relaxed);
+                        if (GpuSceneMB(kind, cap) >= kGpuSceneSmallMB)
+                            Log("[gpuscene] %s needs %u%s (%.0f MB): kept at %u (%.0f MB) by GpuSceneKeepFloorMB", kGpuSceneNames[kind],
+                                need, unit, GpuSceneMB(kind, need), cap, GpuSceneMB(kind, cap));
+                    }
+                } else {
+                    slot->capacity = target;
+                    use = target;
+                    g_gsShrinks[kind].fetch_add(1, std::memory_order_relaxed);
+                    if (GpuSceneMB(kind, cap) >= kGpuSceneSmallMB)
+                        Log("[gpuscene] %s %u -> %u%s (%.0f -> %.0f MB): %s", kGpuSceneNames[kind], cap, target, unit,
+                            GpuSceneMB(kind, cap), GpuSceneMB(kind, target),
+                            target != need ? "shrunk to GpuSceneKeepFloorMB floor" : "shrunk");
+                }
             }
         }
         uint32_t largest = g_gsLargest[kind].load(std::memory_order_relaxed);
@@ -889,6 +937,39 @@ bool ApplyGpuSceneKeepCapacityFix(bool beforeGameCode)
     g.gpuSceneInstalled = true;
     Log("[gpuscene] GpuSceneKeepCapacity installed (2 reserve calls through the thunk at %p, 4 resize calls redirected)", static_cast<void*>(g.gsThunk));
     return true;
+}
+
+void SetGpuSceneAvoidPeakShrink(bool enabled)
+{
+    if (g_avoidPeakShrink.exchange(enabled) != enabled && g.gpuSceneInstalled)
+        Log("[gpuscene] GpuSceneAvoidPeakShrink %s", enabled ? "on" : "off");
+}
+
+void GpuSceneKeepFloorTestVram(double budgetMB, double usedMB)
+{
+    g_gsFloorTestBudgetMB.store(static_cast<int64_t>(budgetMB), std::memory_order_relaxed);
+    g_gsFloorTestUsedMB.store(static_cast<int64_t>(usedMB), std::memory_order_relaxed);
+}
+
+void SetGpuSceneKeepFloorMB(int mb, bool allowed)
+{
+    if (mb < 0) mb = 0;
+    if (mb > 256) mb = 256;
+    bool room = false;
+    const int64_t testBudget = g_gsFloorTestBudgetMB.load(std::memory_order_relaxed);
+    if (testBudget >= 0) {
+        const int64_t testUsed = g_gsFloorTestUsedMB.load(std::memory_order_relaxed);
+        room = testBudget > testUsed && (testBudget - testUsed) >= 2048;
+    } else {
+        uint64_t used = 0, budget = 0;
+        room = GameGpuMemoryKind() == GpuMemoryKind::Dedicated && LatestGameVram(&used, &budget) &&
+               budget > used && (budget - used) >= (2048ull << 20);
+    }
+    const bool active = mb > 0 && allowed && room;
+    const int prevMB = g_gsKeepFloorMB.exchange(mb, std::memory_order_relaxed);
+    const bool prevActive = g_gsKeepFloorAllowed.exchange(active, std::memory_order_relaxed);
+    if (g.gpuSceneInstalled && (prevMB != mb || prevActive != active))
+        Log("[gpuscene] GpuSceneKeepFloorMB %d (active %d, allowed %d, spare>=2GiB %d)", mb, int(active), int(allowed), int(room));
 }
 
 void SetGpuSceneKeepCapacityEnabled(bool enabled)

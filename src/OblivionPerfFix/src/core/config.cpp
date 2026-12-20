@@ -27,6 +27,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.npcFadeInNoRebuild = get(L"Fixes", L"NpcFadeInNoRebuild", c.npcFadeInNoRebuild) != 0;
     c.prepareCollisionBehindLoadingScreen =
         get(L"Fixes", L"PrepareCollisionBehindLoadingScreen", c.prepareCollisionBehindLoadingScreen) != 0;
+    c.collisionPrepareEarly = get(L"Fixes", L"CollisionPrepareEarly", c.collisionPrepareEarly) == 1;
     c.editorIdLookupGuard = get(L"Fixes", L"NameLookupCrashGuard", c.editorIdLookupGuard) != 0;
     c.trapCrashGuard = get(L"Fixes", L"TrapCrashGuard", c.trapCrashGuard) != 0;
     c.horseFadeCrashGuard = get(L"Fixes", L"HorseFadeCrashGuard", c.horseFadeCrashGuard) != 0;
@@ -123,6 +124,14 @@ Config LoadConfig(const wchar_t* iniPath)
     c.physicsSubstepCap = get(L"Fixes", L"PhysicsSubstepCap", c.physicsSubstepCap);
     c.lumenCardsNarrow = get(L"Fixes", L"LumenCardsNarrow", c.lumenCardsNarrow);
     c.lumenScanCull = get(L"Fixes", L"LumenScanCull", c.lumenScanCull);
+    c.lumenMathAvx2 = get(L"Fixes", L"LumenMathAvx2", c.lumenMathAvx2);
+    if (c.lumenMathAvx2 < 0 || c.lumenMathAvx2 > 2) c.lumenMathAvx2 = 0;
+    c.lumenAddFast = get(L"Fixes", L"LumenAddFast", c.lumenAddFast);
+    if (c.lumenAddFast < 0 || c.lumenAddFast > 2) c.lumenAddFast = 0;
+    c.lumenCardsFast = get(L"Fixes", L"LumenCardsFast", c.lumenCardsFast);
+    if (c.lumenCardsFast < 0 || c.lumenCardsFast > 2) c.lumenCardsFast = 0;
+    c.lumenBufferKeep = get(L"Fixes", L"LumenBufferKeep", c.lumenBufferKeep);
+    if (c.lumenBufferKeep < 0 || c.lumenBufferKeep > 2) c.lumenBufferKeep = 0;
     c.repathParallel = get(L"Fixes", L"RepathParallel", c.repathParallel);
     c.waterInfoSkip = get(L"Fixes", L"WaterInfoSkip", c.waterInfoSkip);
     c.waterInfoSpread = get(L"Fixes", L"WaterInfoSpread", c.waterInfoSpread);
@@ -212,6 +221,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.rtSceneBufferKeep = get(L"Fixes", L"RtSceneBufferKeep", c.rtSceneBufferKeep);
     c.dfAtlasKeep = get(L"Fixes", L"DfAtlasKeep", c.dfAtlasKeep);  // dfatlas
     if (c.dfAtlasKeep < 0 || c.dfAtlasKeep > 2) c.dfAtlasKeep = 1;
+    c.dfAtlasStartPeak = get(L"Fixes", L"DfAtlasStartPeak", c.dfAtlasStartPeak) != 0;
     c.dfObjectBufferKeep = get(L"Fixes", L"DfObjectBufferKeep", c.dfObjectBufferKeep) != 0 ? 1 : 0;  // rasavafix
     c.dfMappingReserve = get(L"Fixes", L"DfMappingReserve", c.dfMappingReserve) != 0 ? 1 : 0;
     c.dfAddSpread = get(L"Fixes", L"DfAddSpread", c.dfAddSpread) != 0 ? 1 : 0;
@@ -364,6 +374,9 @@ Config LoadConfig(const wchar_t* iniPath)
     if (c.transientHeapKeepMB < 0) c.transientHeapKeepMB = 0;
     if (c.transientHeapKeepMB > 1024) c.transientHeapKeepMB = 1024;
     c.captureShadowPoolKeep = get(L"Fixes", L"CaptureShadowPoolKeep", c.captureShadowPoolKeep) != 0 ? 1 : 0;
+    c.loadingShadowPoolKeep = get(L"Fixes", L"LoadingShadowPoolKeep", c.loadingShadowPoolKeep);
+    if (c.loadingShadowPoolKeep < 0) c.loadingShadowPoolKeep = 0;
+    if (c.loadingShadowPoolKeep > 2) c.loadingShadowPoolKeep = 2;
     c.menuPreviewRefreshOnce = get(L"Fixes", L"MenuPreviewRefreshOnce", c.menuPreviewRefreshOnce);
     if (c.menuPreviewRefreshOnce) c.menuPreviewRefreshOnce = 1;  // the public build has no lab log mode: 2 reads as on
     c.menuPreviewRefreshLater = get(L"Fixes", L"MenuPreviewRefreshLater", c.menuPreviewRefreshLater) != 0 ? 1 : 0;
@@ -418,6 +431,7 @@ Config LoadConfig(const wchar_t* iniPath)
     if (c.createAheadDueMs < 0) c.createAheadDueMs = 0;
     if (c.createAheadDueMs > 0 && c.createAheadDueMs < 18) c.createAheadDueMs = 18;
     if (c.createAheadDueMs > 33) c.createAheadDueMs = 33;
+    c.createAheadUncapped = get(L"Fixes", L"CreateAheadUncapped", c.createAheadUncapped) != 0 ? 1 : 0;
     c.streamOutEndPlaySlice = get(L"Fixes", L"StreamOutEndPlaySlice", c.streamOutEndPlaySlice);
     if (c.streamOutEndPlaySlice < 0) c.streamOutEndPlaySlice = 0;
     if (c.streamOutEndPlaySlice > 1000) c.streamOutEndPlaySlice = 1000;
@@ -447,6 +461,10 @@ Config LoadConfig(const wchar_t* iniPath)
     c.navmeshBuildNoBusyWait = get(L"Fixes", L"NavmeshBuildNoBusyWait", c.navmeshBuildNoBusyWait) != 0;
     c.busyWaitFlagCheck = get(L"Fixes", L"BusyWaitFlagCheck", c.busyWaitFlagCheck) != 0;
     c.gpuSceneKeepCapacity = get(L"Fixes", L"GpuSceneKeepCapacity", c.gpuSceneKeepCapacity) != 0;
+    c.gpuSceneAvoidPeakShrink = get(L"Fixes", L"GpuSceneAvoidPeakShrink", c.gpuSceneAvoidPeakShrink) == 1;
+    c.gpuSceneKeepFloorMB = get(L"Fixes", L"GpuSceneKeepFloorMB", c.gpuSceneKeepFloorMB);
+    if (c.gpuSceneKeepFloorMB < 0) c.gpuSceneKeepFloorMB = 0;
+    if (c.gpuSceneKeepFloorMB > 256) c.gpuSceneKeepFloorMB = 256;
     c.commandAllocatorTrim = get(L"Fixes", L"CommandAllocatorTrim", c.commandAllocatorTrim) != 0;
     c.cmdMemPregrow = get(L"Fixes", L"CmdMemPregrow", c.cmdMemPregrow);
     if (c.cmdMemPregrow < 0) c.cmdMemPregrow = 0;

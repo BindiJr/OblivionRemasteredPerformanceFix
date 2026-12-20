@@ -229,11 +229,16 @@ void* WorldOf(uint8_t* lcd)
 // PrepareCollisionBehindLoadingScreen: hand the new area to physics before the game's fade-to-game runs; true = remember to finish afterwards.
 bool PrepareFirst(void* delegateInstance)
 {
-    if (!CollisionPrepareEnabled()) return false;
+    if (!CollisionPrepareEnabled()) {
+        CancelEarlyCollision();
+        return false;
+    }
     uint8_t* const lcd = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(delegateInstance) + g.fadeCapture);
-    if (!lcd || !TransitionFrozen(lcd)) return false;
-    void* const world = WorldOf(lcd);
-    return world && PrepareCollisionBegin(world);
+    if (!lcd || !TransitionFrozen(lcd)) {
+        CancelEarlyCollision();
+        return false;
+    }
+    return PrepareCollisionBegin(WorldOf(lcd), lcd, *reinterpret_cast<uint64_t*>(lcd + g.timerOffset), false);
 }
 
 void ExecHook(void* delegateInstance)
@@ -260,6 +265,19 @@ bool ExecIfSafeHook(void* delegateInstance)
 }
 
 }  // namespace
+
+bool TryEarlyCollision(uint8_t* lcd, void* readyWorld)
+{
+    if (!g.installed || !CollisionPrepareEnabled() || !lcd || !readyWorld) return false;
+    uint64_t timer = 0;
+    __try {
+        if (!TransitionFrozen(lcd) || WorldOf(lcd) != readyWorld) return false;
+        timer = *reinterpret_cast<uint64_t*>(lcd + g.timerOffset);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return PrepareCollisionBegin(readyWorld, lcd, timer, true);
+}
 
 bool InstallFadeHook()
 {

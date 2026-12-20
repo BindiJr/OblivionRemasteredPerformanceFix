@@ -10,6 +10,7 @@ tools/GamePaths.ps1
 tools/Find-VCVars.ps1
 # The runner and what it starts
 tools/Run-Benchmark.ps1
+tools/Measure-BenchCapture.ps1
 tools/BenchLib.cs
 tools/BenchBridge.ps1
 tools/Bench-Status.ps1

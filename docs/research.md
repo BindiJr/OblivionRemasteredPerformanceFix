@@ -603,6 +603,382 @@ default since 1.2.4 (a game bug fix, user decision 2026-10-31).
 - **Result:** the Lumen spots disappear (hitch time per spot, stock / fix: 73 / 0, 22 / 0 ms; mixed spot 64 / 34);
   no visible change (visual pass, four scenes).
 
+#### Cheydinhal fade trace and the instance reserve experiment (2026-12-19)
+
+One hidden diagnostic run on build 19115871 with the 2.0.2 proxy, 9850X3D and RTX 4070 SUPER, profile small.
+DoorDiag, HitchLedger and call stack sampling were enabled. Sampling perturbs frame time. Each interval below
+starts within -50 to +250 ms of the end of the texture wait. The sync column is the time inside frame-end
+synchronization in the slowest overlapping game-thread frame. Shadow pool is the timed lookup or allocation
+of `Shadow.Virtual.PhysicalPagePool` on the render thread. The timers overlap and cannot be added.
+
+| Transition | Worst present (ms) | Game thread sync (ms) | Shadow pool (ms) |
+|---|---:|---:|---:|
+| Inn entry | 72.3 | 46.1 | 20.05 |
+| Inn exit | 121.5 | 69.9 | 22.06 |
+| Chapel entry | 64.1 | 47.3 | 21.13 |
+| Chapel exit | 134.5 | 86.7 | 22.66 |
+| West gate enter | 172.1 | 105.0 | 23.41 |
+| West gate exit | 154.5 | 99.6 | 23.93 |
+
+The gate exit recorded a 12 to 192 MiB instance reserve at about +58 ms and a shrink to 48 MiB at +65 ms.
+That gap is between log messages. It does not measure the two resizes. Samples on this leg also show the render
+thread waiting at exe+0x1FE2C20 from about +69 to +99 ms before UpdateLumenMeshCards. Work on other threads could
+overlap any saving. Only this leg had regular 2 ms samples throughout. In the other legs many samples came in
+pairs separated by about 15 ms. The west gate weather drifted slightly towards cloudy.
+
+The old logs show the chosen capacities but omit the initial request. A request of one quarter of the session
+peak would grow to the peak (over one eighth) then immediately shrink if repeated, unless the instance floor
+holds it. This card's 11229 MiB budget left the floor off. The experimental `GpuSceneAvoidPeakShrink` reuses the
+shrink decision to avoid such promotions and logs the request and chosen size. A half-peak request followed by
+a quarter-peak request can also produce the old pattern and is intentionally unchanged.
+
+**Off/on/off result** (`gpu-peak-20261219-101719`, build 2.0.4, same PC and profile, fresh games,
+`CollisionPrepareEarly=0`, CPU-only PresentMon, no stack sampling). Both controls requested 1,048,576 slots,
+reserved 4,194,304 and shrank back 7 ms later on the west-gate exit. With the experiment on, the same request
+went directly to 1,048,576 slots. This avoids 144 MiB of temporary capacity for that buffer and one resize.
+The game still needed 192 MiB earlier in the run. Peak VRAM savings were not measured.
+
+| West gate exit | Off A1 | On B | Off A2 |
+|---|---:|---:|---:|
+| Instance reserve (MiB) | 12 to 192 to 48 | 12 to 48 | 12 to 192 to 48 |
+| Worst present near fade (ms) | 135.6 | 139.1 | 137.8 |
+| Frame-end sync (ms) | 83.6 | 83.2 | 84.7 |
+| Shadow pool call (ms) | 21.85 | 24.79 | 24.20 |
+
+The later chapel-square teleport also skipped that resize. Its worst present in the same window was
+119.9 / 128.2 / 130.3 ms. Both static image checks passed against the A1/A2 difference. The B run had more
+background CPU activity and system-wide page-ins, and its slower gate entry preceded the first avoided allocation.
+With only one B run, there is no demonstrated fade improvement or reliable attribution of a slowdown. Leave
+the experiment off by default.
+
+### Loading shadow pages (`LoadingShadowPoolKeep`, experiment)
+
+In the Cheydinhal trace of 2026-12-19, a west-gate outdoor loading preview had a 256 MiB physical page pool
+allocation. At fade the pool grew by another 256 MiB net and the call took 23.93 ms. The same wrapper address
+can be recycled. It cannot establish that the underlying allocation survived. The two controls above also spent
+over 20 ms in the page pool call. Those times are on the render thread and can overlap other work.
+
+The experiment holds a reference to the most recent ordinary world texture, since the manager may be gone
+by the time the game thread detects the freeze. The reference bridges the loading preview and is released
+before the first non-capture setup after the fade counter advances. The engine still handles size mismatches,
+page clears and cache invalidation. An old depth pyramid can affect visibility and is never retained here.
+The ordinary reference expires after four missed frames. During loading the limit is five seconds at a frame
+check. A memory relief request or insufficient budget disables retention on the next monitor update.
+
+A matching address is a clue. Check the setup time, the physical page pool events and the frame times together
+using the [benchmark procedure](benchmark.md).
+
+**Cheydinhal off/on/off, 2026-12-19** (`shadow-load-20261219-105234`, build 2.0.5, fresh games, small
+profile, CPU-side PresentMon, no frame generation). The physical page pool logged a miss in all 12 control
+windows and reuse in all six B windows. Each B texture matched the offered 512 MiB address after a hold of
+1.28 to 2.89 s. Setup time and frame-end sync are overlapping measurements. Each row below averages six
+transitions. The worst present is selected separately per transition, from 50 ms before to 250 ms after
+the end of the blocking stream call.
+
+| Measurement (ms) | Off A1 | On B | Off A2 | Mean of controls minus B |
+|---|---:|---:|---:|---:|
+| First world shadow setup | 26.08 | 0.86 | 22.99 | 23.67 |
+| Frame-end sync on the slowest overlapping game frame | 81.40 | 53.90 | 73.05 | 23.33 |
+| Worst present near fade | 126.87 | 97.53 | 115.92 | 23.86 |
+
+Every B fade peak was lower than either corresponding control, though west-gate entry beat A2 by only
+1.1 ms. Other stalls remain. On west-gate exit the worst present over the entire post-arrival interval
+was 174.1 / 156.6 / 148.8 ms. Both static image comparisons passed their A1/A2 thresholds. The visual
+run recorded just one matching reuse, so transient shadow correctness still needs inspection.
+
+Keep this opt-in pending a repeat. Chapel Square recorded 92.4 / 83.1 / 102.7 FPS and 0 / 528 / 0 ms of
+hitches. B's first present above 33 ms began 11.89 s into that view, about 21 s after shadow setup.
+Other processes reached roughly six CPU cores during that burst and system page-ins peaked at 96,924/s
+in the scene. The game recorded zero hard faults/s and the memory monitor logged no time over budget.
+These observations cannot isolate the cause. Repeat with low background activity, checking the whole
+post-arrival interval and the static scenes separately from fade peaks.
+
+**Reverse confirmation** (`shadow-confirm-20261219-115718`, same build and settings, on/off/on).
+The separate sampled run is excluded throughout. Each timing is the mean over the same six transitions.
+
+| Measurement (ms) | On B1 | Off A | On B2 |
+|---|---:|---:|---:|
+| First world shadow setup | 0.86 | 24.30 | 0.85 |
+| Frame-end sync | 50.60 | 69.98 | 54.17 |
+| Worst present near fade | 95.83 | 122.12 | 97.55 |
+
+Across both orders there were three fresh games per setting. The 18 patched fades all showed matching
+addresses and reuse, and all 18 controls recorded a miss. Mean setup fell from 24.46 to 0.86 ms, sync
+from 74.81 to 52.89 ms, and the mean fade peak from 121.63 to 96.97 ms. West-gate entry remains
+inconsistent (152.5 / 145.6 / 163.1 ms in the reverse test). Excluding both gate legs, the inn and
+chapel improved in both orders. The four reverse visual comparisons passed the fixed thresholds,
+with one matching reuse per patched visual run. This does not test the first visible frame.
+
+Chapel Square recorded 97.9 / 96.4 / 93.9 FPS and 0 / 215.6 / 209.6 ms of hitches with low page-in
+activity throughout. Long sync waits occur with either setting. West Road recorded 89.7 / 99.2 / 95.2
+FPS. Keep the change opt-in pending normal-resolution play testing and investigation of the static stalls.
+
+The separate trace shows a render-thread wait under the Lumen scene update (exe+0x1FE2C20 through
+exe+0xF38571) on both outdoor exits from interiors and both gate legs. On gate entry it appears in
+samples around 74, 90 and 105 ms into the slow present. The samples came in clusters about 15 ms apart.
+They establish neither a continuous wait duration nor which task was outstanding. The original runner
+did not collect static stacks, so the 163.9 ms Chapel Square present has no stack evidence in this trace.
+The [worker trace](benchmark.md) adds task workers and static sampling for follow-up.
+
+**Combined pool-retention A-B-A** (`comb-20261219-132303`, experimental 2.0.5 `shadow-load` DLL, `cheydinhal`,
+`inn-door`/`chapel-door`/`west-gate`/`west-road-noon`/`chapel-square-noon`, profile `small`, reversed ON/OFF/ON
+plus frozen visual ON/OFF). ON enables `LoadingShadowPoolKeep=1` with stock UE5 CVars
+`r.bFlushRenderTargetsOnWorldCleanup=0` and `r.RenderTargetPoolMin=2048`. All three perf runs had
+`reversed_ts=False`, zero PresentMon errors, `availMin` 27.3-27.5 GB, and `7,700-7,701 MiB` startup spare VRAM.
+
+| Metric | On B1 | Off A | On B2 |
+|---|---:|---:|---:|
+| Pool misses (new target) | 110 | 183 | 106 |
+| Total pool-miss alloc (ms) | 216.0 | 470.2 | 196.2 |
+| Pool flushes | 0 | 390 | 0 |
+| `HZBPhysicalPagePool` misses (ms) | 3 (5.4) | 11 (24.5) | 3 (5.3) |
+| `SkyLight` / `SkyAtmosphere` alloc (ms) | 19.6 | 42.1 | 11.9 |
+| `Shadow.Virtual.PhysicalPagePool` misses (ms) | 10 (120.6) | 19 (335.8) | 10 (128.0) |
+| `[loadshadow]` matched / eligible | 9/9 | 0/10 (off) | 8/8 |
+| First world shadow init mean (ms) | 0.34 | 23.22 | 0.36 |
+| Max RT pool memory (MiB) | 2,241 | 1,858 | 2,256 |
+| Door `afterWorstMs` sum (6 transitions) | 756.0 | 847.9 | 651.6 |
+| Door frames >50 ms / >100 ms | 30 / 21 | 32 / 20 | 28 / 20 |
+
+Median per-door changes (ON vs OFF): `inn-door/enter` after worst 67.9 -> 39.0 ms (-42.6%), `inn-door/exit`
+164.2 -> 133.6 ms (-18.6%, hitch 436 -> 282 ms), `chapel-door/exit` 187.8 -> 152.1 ms (-19.0%, hitch
+520 -> 313 ms), `west-gate/enter` 221.7 -> 169.9 ms (-23.4%, 1% low 51.0 -> 64.5), `west-gate/exit`
+144.2 -> 127.0 ms (-12.0%, fps 91.8 -> 97.3), `chapel-door/enter` 62.1 -> 82.3 ms (B1 134.5, B2 30.1).
+`chapel-square-noon` worst frame fell from 139.6 to 55.6 ms (-60.2%). The frozen visual pass passed both
+scenes (`west-road-noon` SSIM 0.9885, MAD 1.46, changed 0.3%, luma +0.03%; `chapel-square-noon` SSIM 0.9984,
+MAD 0.36, changed 0.0%, luma +0.02%). The earlier -8.31% brightness shift on `rtpool-keep`'s `west-gate-exit`
+snapshot did not reproduce (`a->b1` luma -0.38%, `a->b2` -0.25%, `b1->b2` +0.14%, SSIM >= 0.9911), confirming
+transient exposure timing rather than stale HZB/shadow/sky targets.
+
+The remaining ~120-128 ms of `Shadow.Virtual.PhysicalPagePool` misses in B1/B2 are 256 MiB allocations
+(`11.5-13.9 ms`) triggered ~1 s before fade-in when world drawing briefly turns on behind the loading screen;
+at fade-in itself, both `PhysicalPagePool` and `HZBPhysicalPagePool` reuse in 0.00 ms.
+
+In the follow-up worker trace (`shadow-workers-20261219-123241-trace-b`), `VERSION.dll+0x1779C0` resolves via
+the `shadow-load` PDB to `opf::RenderHook` (`src/OblivionPerfFix/src/render/rt_build_batch.cpp:247`, wrapping
+`FDeferredShadingSceneRenderer::Render` at `exe+0x1D5E0F8`). During the worst fade-in frames, `RenderThread 0`
+waits inside `UpdateLumenScene` (`exe+0x1FE2C20 > exe+0xF38571`) for the single-threaded `FLumenSceneUpdateTask`
+(`exe+0x1FC7870 > exe+0x1FBAC60 > exe+0x1F95F10`, `UpdateLumenScenePrimitives`), which calls SSE double-precision
+transform/bounds math at `exe+0xEAE0B0` (`0x1F96A12`, `0x1F97DBE`) while other worker threads remain 60-83% idle.
+The `west-gate/enter` `Background Worker #6` spike (`exe+0x390BC40 > ... > exe+0x41FE7C0 > exe+0x418122E`) is
+Recast navmesh tile building (`RecastBuildLayers` / `rcBuildHeightfieldLayers`), and the `west-gate/exit`
+`exe+0x6011C00 > ... > exe+0x606B080` workers are `oo2::OodleLZ_Decompress`.
+
+**`LumenMathAvx2` A-B-A** (`lmath-20261219-140412`, `build/lumen-math`, `cheydinhal`, `profile small`,
+`reversed_ts=False` on all 4 runs, all stacked on top of `LoadingShadowPoolKeep=1` +
+`r.bFlushRenderTargetsOnWorldCleanup=0` + `r.RenderTargetPoolMin=2048`; opt-in default `0` in
+`src/OblivionPerfFix/src/render/lumen_math_avx2.cpp`). Pure AVX2 (no FMA, runtime CPUID+OSXSAVE+XGETBV gated)
+replaces the 4 non-aliasing call sites inside `UpdateLumenScenePrimitives` (`exe+0x1F96A12`, `0x1F97DBE` ->
+`exe+0xEAE0B0`; `exe+0x1F97781`, `0x1F97DD3` -> `exe+0x26EDAF0`).
+
+- Offline parity & microbenchmark (against mapped Steam exe): `0/100,000` `MatrixMul44d` diffs, `0` non-NaN
+  `Box3fTransformBy44d` diffs (only 6 `qNaN` sign-bit differences on synthetic NaN rows); `1.82x` / `1.60x`
+  faster individually (`1.87x` separate, `2.09x` fused).
+- Mode 2 call counts (`c2`, one 4-minute Cheydinhal run): **`6,996,431` `MatrixMul44d`** and **`6,920,375`
+  `Box3fTransformBy44d`** calls total (`3.14M` in a single 66 s window around `west-gate`, ~1.5M per exterior
+  transition).
+- Exact fade-in `sync_ms` (`since_fade` 0..1 from `OblivionPerfFix-ledger.csv`, sum over 9 fades >= 15 ms):
+  ON B1 **`481.8 ms`** (mean `53.5`), OFF A **`523.8 ms`** (mean `58.2`), ON B2 **`453.5 ms`** (mean `50.4`),
+  ON C2 **`476.3 ms`** across the matching 9 fades (`496.5` incl. one extra `20.2 ms` fade). Exterior fades
+  improved consistently across ON runs (e.g. fade 5: `60.6 -> 51.3 / 53.2 / 53.1 ms`, `-8.1 ms`; fade 6:
+  `84.6 -> 79.3 / 78.3 / 72.2 ms`, `-8.0 ms`; fade 9: `67.2 -> 55.1 / 51.2 / 52.3 ms`, `-14.3 ms`).
+- Door frames `>50 ms`: `32` (OFF) -> `29` (B1) / `28` (B2) / `31` (C2). `afterWorstMs` in `compare.md` was
+  dominated by post-fade noise (`b2` had `37,910/s` page-ins on `west-gate/exit`).
+- Because ~1.5M instances per exterior transition still run on **one single worker thread** while 5-6 others
+  sit 60-83% idle, the larger remaining win is either fusing/parallelizing `0x1F978A3..0x1F97E7E` or reducing
+  redundant work in `UpdateLumenScenePrimitives`.
+
+**`LumenAddFast` A-B-A + visual** (`ladd-20261219-144317`, `build/lumen-add` after fixing `EmitStub` `sub rsp, 0x20`
+stack alignment for `exe+0x1F978A3`'s 16-byte-aligned `rsp` and guarding `boundsArr->Num` before fallback;
+`cheydinhal`, `profile small`, `reversed_ts=0` and `restarts=0` on all 6 runs, stacked on `LoadingShadowPoolKeep=1` +
+`r.bFlushRenderTargetsOnWorldCleanup=0` + `r.RenderTargetPoolMin=2048` + `LumenMathAvx2=1`; opt-in default `0` in
+`src/OblivionPerfFix/src/render/lumen_add_fast.cpp`).
+
+- Mode 2 throughput (`c2`, entire 4-minute Cheydinhal run): **`10,068` primitives, `6,920,375` instances** (exact match
+  to `lmath-c2`'s `6,920,375` `Box3fTransformBy44d` calls), `931` batches >= 512 (`maxBatch=33,890`), **`169.00 ms` total
+  (`24.4 ns/instance`)** — `17.89 + 20.18 + 115.27 + 15.66 ms` across the four report windows.
+- Visual pass (`visual-b1` vs `visual-a`): `west-road-noon` `same` (`SSIM=0.9884`, `MAD=1.41`, `PSNR=38.9 dB`,
+  `changed=0.2%`, `brightness=+0.02%`); `chapel-square-noon` `same` (`SSIM=0.9985`, `MAD=0.37`, `PSNR=47.9 dB`,
+  `changed=0.0%`, `brightness=-0.05%`).
+- Door frames `>100 ms` (sum across 6 doors): **`20`** across all 4 `lmath` runs and `ladd-a` (`LumenMathAvx2=1` only)
+  -> **`18` (`b1`) / `17` (`b2`) / `19` (`c2`)** (`inn-door/exit` and `chapel-door/exit` each dropped `3 -> 2` in both
+  `b1` and `b2`).
+- Exact loading-state fade-in `sync_ms` (`since_fade == 1.0`, `state == loading`, 7 fades >= 15 ms):
+  - `lmath-a` (both OFF): **`485.6 ms`** (mean `69.4 ms`)
+  - `lmath-b1/b2/c2` (`LumenMathAvx2=1`): **`442.9 / 413.8 / 438.2 ms`** (mean `63.3 / 59.1 / 62.6 ms`)
+  - `ladd-a` (`LumenMathAvx2=1` only): **`408.5 ms`** (mean `58.4 ms`)
+  - `ladd-b1 / b2 / c2` (`+LumenAddFast`): **`393.1 / 361.5 / 396.0 ms`** (mean `56.2 / 51.6 / 56.6 ms`).
+  First 3 fades improved consistently across all ON runs (`53.9 -> 48.4/47.2/46.7`, `50.2 -> 42.6/42.3/41.8`,
+  `51.5 -> 42.1/44.0/48.5 ms`).
+- **Caveat / conclusion:** `ladd-a` had the lowest background CPU of all 8 runs (`otherCores` avg/max `1.21/3.16` vs
+  `1.66/4.92` in `b1`, `1.68/4.40` in `b2`, `1.47/4.32` in `c2`), and post-arrival `afterWorstMs` sum was **not**
+  lower on `b1/b2` (`598.5 ms` OFF vs `736.4 / 673.0 / 666.0 ms` ON). With all 6.92M instances already down to
+  `169.0 ms` total (`24.4 ns/instance`), multi-threading `LumenAddFast` has little remaining headroom; the real
+  remaining door-transition wins sit on `RenderThread 0` (the `D3D12Core.dll+0x824DC` kernel call and
+  `UpdateLumenMeshCards` `exe+0x1F41AA0`).
+
+**Exact fade-in `RenderThread 0` wait breakdown (`trace-b`) & `TransientHeapKeepMB` sweep** (`theap-20261219-152041`,
+`build/lumen-add`, `cheydinhal`, `profile small`, `reversed_ts=0` and `restarts=0` on all 4 runs, stacked on
+`LoadingShadowPoolKeep=1` + `r.bFlushRenderTargetsOnWorldCleanup=0` + `r.RenderTargetPoolMin=2048` +
+`LumenMathAvx2=1` + `LumenAddFast=1`).
+
+- Exact `trace-b` kernel waits (`win32u.dll+0x60D0` = `NtGdiDdDDIWaitForSynchronizationObjectFromCpu`, 128/491
+  `RenderThread 0` samples across the 6 worst fade-ins): `87` (68%) `ID3D12Device::CreateCommittedResource`
+  (`exe+0x25407F6`, vtable +0xD8, 64 texture / 23 buffer) and `41` (32%) `ID3D12Device::CreateHeap`
+  (`exe+0x2555D15`, vtable +0xE0, `FRHITransientHeapCache::Acquire` -> `FD3D12TransientHeap`, all 41 coinciding
+  with GT waiting in `SyncHook` after the Lumen task wait).
+- `TransientHeapKeepMB` reuse (`[heapkeep]`):
+  - `256 MiB` (`b1` / `b2`): `12` / `32` heaps reused, **`13` / `14` evicted** (did not fit).
+  - **`512 MiB` (`c512`)**: **`47` heaps reused** (`9 + 9 + 18 + 11`), **`0` evicted** (peak held `512 MiB`).
+- Exact all-10-fade `sync_ms` (`since_fade == 1.0`, `>= 5 ms`):
+  - `a(0)` (`otherCores 1.28/3.21`): **`414.5 ms`** (7 loading fades: **`360.4 ms`**; `doorWorstSum 655.8`, `>50=30`, `>100=18`)
+  - `b1(256)` (`otherCores 1.54/3.34`): `520.0 ms` (7 loading: `470.8 ms`; `doorWorstSum 913.0`, noisy cold run)
+  - `b2(256)` (`otherCores 1.70/4.25`): `373.0 ms` (7 loading: `327.9 ms`; `doorWorstSum 659.1`, `>50=32`, `>100=17`)
+  - **`c512(512)` (`otherCores 1.28/3.20`)**: **`329.2 ms`** (7 loading: **`285.6 ms`, `-74.8 ms` / `-20.8%` vs `a(0)`**;
+    `doorWorstSum 625.9`, `>50=28`, `>100=17`). First loading fade dropped `45.3 -> 10.2 ms`; `inn-door/exit`
+    `afterWorstMs` `153.6 -> 123.2 ms` (`-19.8%`); `west-gate/exit` `>100 ms` `5 -> 4`, hitch `326 -> 224 ms` (`-31.3%`).
+- Cumulative loading-state fade-in `sync_ms` today: `lmath-a` `485.6 ms` (mean `69.4 ms`) -> `theap-c512` `285.6 ms`
+  (mean `40.8 ms`, **`-200.0 ms` / `-41.2%`**).
+- Next: `LumenCardsFast` (`exe+0x1F42820` drops per-instance 4-byte `memcpy` at `exe+0x1F42894` -> `VCRUNTIME140.dll+0x1B360`;
+  `exe+0x1F41EF0` SSE-packs 32-byte `PrimitiveGroup` upload entries) + fresh worker trace after combined retention.
+
+**`LumenCardsFast` A-B-A + mode-2 stats + visual** (`lcards-20261219-154633`, `build/lumen-cards`, `cheydinhal`,
+`profile small`, `reversed_ts=0` and `restarts=0` on all 6 runs, stacked on `LoadingShadowPoolKeep=1` +
+`r.bFlushRenderTargetsOnWorldCleanup=0` + `r.RenderTargetPoolMin=2048` + `TransientHeapKeepMB=512` +
+`LumenMathAvx2=1` + `LumenAddFast=1`; opt-in default `0` in `src/OblivionPerfFix/src/render/lumen_cards_fast.cpp`,
+installed after `LumenCardsNarrow`).
+
+- Mode 2 counts (`c2`, entire 4-min run):
+  - **Mapping loop (`exe+0x1F42820`)**: **`25,085` primitives / `6,779,796` instances** (stock called imported
+    4-byte `memcpy` at `exe+0x6BFC458` -> `VCRUNTIME140.dll+0x1B360` **6.78 million times** per 4-min run!)
+  - **Primitive-group upload loop (`exe+0x1F41EF0`)**: **`14,101` calls / `7,545,934` items**
+  - **`[heapkeep]` re-confirmation (`512 MiB`)**: **`46` heaps reused** (`9 + 9 + 18 + 10`), **`0` evicted**.
+- Visual pass (`visual-b1` vs `visual-a`): `west-road-noon` `same` (`SSIM=0.9907`, `MAD=1.31`, `PSNR=39.7 dB`,
+  `changed=0.3%`, `brightness=+0.01%`); `chapel-square-noon` `same` (`SSIM=0.9987`, `MAD=0.35`, `PSNR=48.9 dB`,
+  `changed=0.0%`, `brightness=+0.00%`).
+- Exact fade-in `sync_ms` (`since_fade == 1.0`, `>= 5 ms`):
+  - `a(0)`: `allFades(10) = 329.6 ms`, `loadFades(7) = 287.1 ms` (mean `41.0 ms`, `>100=17`) — reproduces
+    `theap-c512` (`329.2 / 285.6 ms`) within `0.5%`!
+  - `b1(1)`: `allFades(10) = 298.5 ms`, **`loadFades(7) = 254.6 ms` (`-32.5 ms` / `-11.3%`, mean `36.4 ms`, `>100=16`)**
+  - `b2(1)`: `allFades(10) = 290.9 ms`, **`loadFades(7) = 247.3 ms` (`-39.8 ms` / `-13.9%`, mean `35.3 ms`, `>100=17`)**
+  - `c2(2)`: `allFades(10) = 294.2 ms`, **`loadFades(7) = 251.1 ms` (`-36.0 ms` / `-12.5%`, mean `35.9 ms`, `>100=17`)**
+  - `doorWorstSum`: `611.2` (OFF) -> `634.4` (`b1`) / **`580.6` (`b2`)** / **`596.5` (`c2`)**.
+  - Fade 4 (`west-gate/enter`): `58.3 -> 42.6 / 39.7 / 48.0 ms` (`-10.3` to `-18.6 ms`!).
+- **Cumulative loading-state fade-in `sync_ms` progression today (7 fades):**
+  - `lmath-a` (pool keep + shadow keep, before Lumen/TransientHeap wins): **`485.6 ms`** (mean `69.4 ms`)
+  - `+ LumenMathAvx2=1` (`ladd-a`): **`408.5 ms`** (mean `58.4 ms`, `-15.9%`)
+  - `+ LumenAddFast=1` (`theap-a`): **`360.4 ms`** (mean `51.5 ms`, `-25.8%`)
+  - `+ TransientHeapKeepMB=512` (`theap-c512` / `lcards-a`): **`285.6 / 287.1 ms`** (mean `40.9 ms`, **`-41.1%`**)
+  - `+ LumenCardsFast=1` (`lcards-b1/b2/c2` mean): **`251.0 ms`** (mean **`35.9 ms`**, **`-234.6 ms` / `-48.3%`**).
+
+**Fresh full-stack worker trace** (`ftrace-20261219-162540-full`, `build/lumen-cards`, `fast` 1 ms sampler,
+`cheydinhal`, `profile small`, `restarts=0`, all verified wins ON: `LoadingShadowPoolKeep=1` +
+`r.bFlushRenderTargetsOnWorldCleanup=0` + `r.RenderTargetPoolMin=2048` + `TransientHeapKeepMB=512` +
+`LumenMathAvx2=1` + `LumenAddFast=1` + `LumenCardsFast=1`).
+
+- Exact fade-in `sync_ms` (`since_fade == 1.0`, `>= 5 ms`): `allFades(10) = 294.8 ms`, `loadFades(7) = 252.0 ms`
+  (mean `36.0 ms`). Even under 1 ms stack sampling: `inn-door/exit` `24.3 ms` (was `53.3`), `chapel-door/exit`
+  `30.6 ms` (was `59.2`), `west-gate/enter` `46.4 ms` (was `84.1`), `west-gate/exit` `37.7 ms` (was `68.3`).
+- `RenderThread 0` inside the 6 matched fade-in windows (`163` samples) vs earlier `trace-b`:
+  - `CreateHeap` (`FD3D12TransientHeap`): `41` -> **`0` (0.0%)**
+  - `WaitLumenSceneTask` (`FLumenSceneUpdateTask`): `78` -> **`3` (1.8%)**
+  - `UpdateLumenMeshCards` self + `VCRUNTIME140` copy: `44` -> **`0` (0.0%)** (only `7` GPU buffer alloc/resize
+    calls remain: `4` `0x270B520` upload init + `3` `0x270CB10` resize)
+  - **`CreateCommittedResource`: `57` (35.0%)** — `23x` from `FRenderTargetPool::FindFreeElement` (`0x26DC1E0`),
+    `7x` `UpdateLumenMeshCards` buffers, `4x` `GPUScene.Update` (`0x1DD8D40`), `4x` Lumen targets (`0x1FD6BE0`)
+  - **`CreatePlacedResource`: `17` (10.4%)** (`9x` `0x1CBBC20`, `5x` `0x1CBBAE0`)
+  - **`UpdateAllPrimitiveSceneInfos`: `14` (8.6%)**
+- **Root cause found in `[doordiag]`:** peak pool memory hit **`2,294 MiB`** while `r.RenderTargetPoolMin=2048` —
+  evicting `Shadow.Virtual.PhysicalPagePool` (`256 MiB`, `11x` misses / `160.49 ms` incl. `32.16 ms` at `fade 9`),
+  `VirtualPhysicalTexture` (`35x` / `27.40 ms`), `GlobalDistanceField.*` (`24x` / `18.65 ms`), and
+  `SkyAtmosphere.SkyViewLut` (`7x` / `9.34 ms`). Next zero-rebuild test: `r.RenderTargetPoolMin=3072` vs `2048`.
+
+**Ruled out: raising `r.RenderTargetPoolMin` from `2048` to `3072`** (`rt3072-20261219-163445`, `build/lumen-cards`,
+`cheydinhal`, `profile small`, `reversed_ts=0` and `restarts=0` on all 3 runs, full stack ON):
+- Total pool misses were virtually unchanged: `b1(3072)` **`106` (`236.5 ms`)**, `a(2048)` **`109` (`203.9 ms`)**,
+  `b2(3072)` **`107` (`227.9 ms`)**; `Shadow.Virtual.PhysicalPagePool` stayed `11 / 10 / 11` (`165.6 / 128.2 / 152.9 ms`);
+  `VirtualPhysicalTexture` stayed **`35 / 35 / 35`** (`31.3 / 26.4 / 27.7 ms`); peak pool memory stayed `2,240-2,256 MiB`.
+- `loadFades(7)` `sync_ms` was mixed (`244.8 / 281.0 ms` vs `258.5 ms`), though `doorWorstSum` edged lower
+  (`723.5 / 695.4` vs `746.3`) and `>100` was `17 / 17` vs `19`.
+- **Conclusion:** keep **`r.RenderTargetPoolMin=2048`**. The remaining `10-11` `PhysicalPagePool` and `35`
+  `VirtualPhysicalTexture` misses are **not** pool-min evictions — they are explicit target/VT re-creations
+  (and `PhysicalPagePool`'s extra `+262 MiB` alloc while `LoadingShadowPoolKeep` holds its buffer during loading).
+
+**`LumenBufferKeep` v1** (`lbuf-20261219-170235`, `build/lumen-buf`, `cheydinhal`, `profile small`, `reversed_ts=0`,
+`restarts=0`, visuals `same` `SSIM=0.9850/0.9977`):
+- `loadFades(7)` `sync_ms`: `b1` `274.8 ms`, `a` `316.8 ms`, `b2` `271.7 ms`, `c2` `255.6 ms` (`otherCores 2.05/2.19/2.20/1.35`).
+- Mode 2 (`c2`) caught a key design gap: v1 only inspected `*outBuf`, so after `FLumenSceneData` resets across doors
+  (`*outBuf == nullptr`), it logged `1,254/1,253 kept` in minute 1 (`lastDelta 0.01-0.03 MiB`), then `0 kept` in
+  minutes 2-4 with **`113` power-of-2 resizes still occurring** (`21` `PrimitiveGroup`, `41` `MeshCards`, `34`
+  `Heightfield`, `17` `InstanceToMeshCards`). Upgraded to v2 with per-buffer session-peak tracking (`g_peakBytes[4]`,
+  world requests >= `16 KiB`, `MemoryRelief`-gated, matching `DfObjectBufferKeep`).
+
+**`LumenBufferKeep` v2** (`lbuf-20261219-174404`, `build/lumen-buf` `D130107F...`, `cheydinhal`, `profile small`,
+`reversed_ts=0` and `restarts=0` on all 6 runs, visuals `same`: `west-road-noon` `SSIM=0.9886` `MAD=1.44` `chg=0.1%`
+`luma=+0.02%`; `chapel-square-noon` `SSIM=0.9984` `MAD=0.39` `chg=0.0%` `luma=-0.01%`):
+- Mode 2 (`c2`) crushed non-`Heightfield` resizes from `79` (v1) to **`16`** (`PrimitiveGroup`: `7` `jumpedToPeak`,
+  `7,557` kept, `9` resizes / `0` in min 4, peak `64 MiB`; `MeshCards`: `8` `jumpedToPeak`, `13,268` kept, `0` resizes
+  in mins 2-4, peak `0.50 MiB`; `InstanceToMeshCards`: `5` `jumpedToPeak`, `4,034` kept, `7` resizes / `0` in min 4,
+  peak `16 MiB`; `Heightfield` stayed `0.00 MiB` with `34` tiny resizes).
+- `loadFades(7)` `sync_ms`: `a(0)` **`275.3 ms`** -> `b1(1)` `262.7 ms`, `b2(1)` **`249.0 ms`**, `c2(2)` **`245.9 ms`**
+  (ON mean `252.5 ms`, **-22.8 ms / -8.3%**; `west-gate/enter` `64.6 -> 38.4 ms` in `c2`). `allFades(10)`:
+  `321.0 -> 314.7 / 294.5 / 297.9 ms`. Average FPS: `134.8` (`a`) -> `131.3` (`b1`, `cpu=2.05`), `136.7` (`b2`,
+  `cpu=1.78`), `138.8` (`c2`, `cpu=1.73`). Caveat: `b2`/`c2` had `143K`/`88K` system page-in spikes and `>100` stayed
+  flat at `28` (`doorWorst` mixed `615.6` vs `619.6-660.6`). Kept ON (`=1`) for the overnight confirmation batch.
+
+**Follow-up discoveries prepared for the overnight batch** (from `ftrace-20261219-162540-full` + Codex read-only pass):
+- `LoadingShadowPoolKeep=2`: `7/7` transitions hit a `11.5-16.3 ms` (`89 ms` total) `PhysicalPagePool` miss during
+  `DrawBehindLoadingScreen=3` because `BeforeView` held `g_load.texture` until `fade` incremented, and `fade 9` hit an
+  extra `32.16 ms` miss when `kLoadMs = 5000 ms` expired at `5190 ms`. Mode `2` borrows/re-holds `g_load.texture` for
+  `DrawBehindLoadingScreen` and raises the timeout to `15 s` (`Room(used, budget)` still gates VRAM).
+- `GpuSceneKeepFloorMB=48` (+ re-testing `GpuSceneAvoidPeakShrink=1`): `ftrace` showed both `12 -> 192 -> 48 MB` in 6 ms
+  (`GpuSceneAvoidPeakShrink=0` left off) and `48 -> 12 -> 48 MB` across interior/exterior doors (`InstanceBufferFloor`
+  only fires at `>= 14000 MiB` budget). Opt-in floor holds `InstanceSceneData` at a power-of-two MiB floor when
+  `Dedicated` + `>= 2 GiB` spare VRAM.
+- `DoorDiag` blind spot fixed (Codex catch): `44/57` `CreateCommittedResource` fade-in samples bypass `0x26DC760` via
+  RDG's direct call `exe+0x26AFAAE -> exe+0x26DC1E0`. Added `[doordiag] rdg-pool` miss/slow logging with dims, format,
+  flags, and same-size `free`/`held` counts.
+- Startup CVar candidate (Codex catch, verified in exe): `RHI.TransientAllocator.TextureCacheSize=256` +
+  `BufferCacheSize=256` (defaults `64`, read-only, set via `Engine.ini [SystemSettings]`).
+- Parked: `UpdateAllPrimitiveSceneInfos` (`0x21C2840`) — redundant work confirmed, but `0/14` samples overlapped GT
+  `sync_ms`.
+
+**Batch suite results** (`overnight-20261219-182234`, `build/overnight` `E6C87512...`, `LumenBufferKeep=1`, `rev=0`,
+`restarts=0` on all 13 completed runs; `version.dll` restored cleanly):
+- **`lshadow2` (`LoadingShadowPoolKeep=2` vs `1`) — REJECT mode 2's pre-draw release, keep mode `1`:**
+  - `b1(2)`: `loadFades(7) = 360.9 ms`, `pppMiss = 20 / 298.1 ms`, `predraw = 0/7`.
+  - `a(1)`: **`265.2 ms`**, `pppMiss = 14 / 163.4 ms` (`8/9` matched in `0.03-0.13 ms`; only `fade 9` expired at `5 s` for `30.16 ms`).
+  - `b2(2)`: `336.4 ms`, `pppMiss = 20 / 295.6 ms`, `predraw = 0/7`. Visuals `same` (`SSIM=0.9875 / 0.9987`).
+  - Cause: `DrawBehindLoadingScreen=3` returned from `InitializeHook` in `0.003 ms` (`miss`), releasing `g_load.texture` so every fade paid `21-27 ms`. Only the `5 s -> 15 s` timeout bump should be kept.
+- **`gsfloor` (`GpuSceneKeepFloorMB=64` + `GpuSceneAvoidPeakShrink=1` vs `0/0`) — DROP floor, KEEP `GpuSceneAvoidPeakShrink=1`:**
+  - `b1(64/1)`: `291.9 ms` (`cpu=1.88`, `pageIn=8,151.9`, dipped `< 2 GiB` spare 3x late); `a(0/0)`: **`229.5 ms`** (`cpu=1.27`, `pageIn=50.8`, `>100=26`); `b2(64/1)`: `240.1 ms` (`doorWorst=609.0`, `141.3 FPS`). Visuals `same` (`SSIM=0.9876 / 0.9981`).
+  - Resizes dropped `11 -> 6` (zero `48 -> 12` shrinks, zero `12 -> 192 -> 48` 6-ms thrash), but frame times were flat on top of the current stack.
+- **`trcache` (`RHI.TransientAllocator.TextureCacheSize=256` + `BufferCacheSize=256` vs `64/64`) — RULED OUT (keep stock `64/64`):**
+  - Effective values verified via `result.json` (`"256.0"` vs `"64.0"`).
+  - `b1(256)`: `387.1 ms` (`cpu=2.19`, `doorWorst=794.7`, `>50/100=50/32`, `130.5 FPS`);
+  - **`a(64)`**: **`201.2 ms`** (**new record, `28.7 ms/fade`**, −58.6% vs `485.6 ms` baseline earlier today; `cpu=1.48`, `pageIn=434.7`, `>50/100=47/27`, `135.0 FPS`);
+  - `b2(256)`: `236.2 ms` (`cpu=1.59`, `pageIn=3,799.8`, `doorWorst=609.6`, `>50/100=44/28`, `138.0 FPS`).
+- **#1 next test (unlocked by `[doordiag] rdg-pool`):** `DistanceFields.DistanceFieldBrickTexture` hit **`36` misses** for **`248.54 ms`** (`lshadow2-b1`, max **`92.08 ms`**) and **`214.47 ms`** (`trcache-a`, max **`48.18 ms`**) walking `8 -> 16 -> 32 -> 64 -> 128 -> 256 MB` across doors because **`DfAtlasKeep=0`** was off in `OblivionPerfFix.ini`. Testing `DfAtlasKeep=1` next (already compiled and verified bit-identical; zero rebuilds).
+- `otrace` note: skipped cleanly by `try/catch` due to `-StackMode` param name typo (fixed to `-StackSampler fast -StackIntervalMs 1`).
+
+**`DfAtlasStartPeak=1`** (`dfatlas-20261219-195132`, `build/dfatlas` `67E4C7EC...`, `cheydinhal`, `profile small`,
+`reversed_ts=0` and `restarts=0` on all 5 runs, visuals `same`: `west-road-noon` `SSIM=0.9881` `MAD=1.41` `chg=0.3%`
+`luma=+0.02%`; `chapel-square-noon` `SSIM=0.9987` `MAD=0.32` `chg=0.0%` `luma=+0.01%`):
+- Prior run `dfatlas-20261219-191851` proved `DfAtlasKeep=1` alone logged **`kept in 0 frames`** (`39` re-creations /
+  `215.2 ms`, longest `43.3 ms`) because UE 5.3 destroys and recreates `FDistanceFieldSceneData` across doors
+  (`!tex`, climbing `16 -> 32 -> 64 -> 128 -> 256 MB` on every exterior transition).
+- With `DfAtlasStartPeak=1` (`gameZ >= 2`, `LoadingScreenNow() == 1`, `Dedicated` + `>= 2 GiB` spare VRAM):
+  - `DistanceFields.DistanceFieldBrickTexture` misses dropped **`36 / 125.0 ms`** (`a`) -> **`11 / 26.1 ms`** (`b1`,
+    −79.1%) and **`11 / 20.2 ms`** (`b2`, **−83.8%**; **−90.6%** vs earlier `215.2 ms`!).
+  - `[dfatlas]` stats went from `kept in 0 frames` to **`kept in 4,652 / 4,678 frames`** (`18` re-creations total,
+    `26.4 / 20.5 ms`, longest **`8.8 / 7.0 ms`** — **zero** `64/128/256 MB` misses after the first exterior load!).
+  - `loadFades(7)` `sync_ms`: `b1` **`232.0 ms`**, `a` `253.4 ms`, `b2` `254.5 ms` (`b2` had 5/7 fades `23.7-31.6 ms` +
+    one `60.7 ms` outlier at `west-gate/enter`); `allFades(10)`: `274.1 / 301.5 / 297.3 ms`; `west-road-noon` 1% low
+    `64.9 -> 80.4 FPS` (+23.9%), worst `21.9 -> 16.4 ms` (−25.3%); `chapel-square-noon` 1% low `75.8 -> 82.3 FPS`
+    (+8.5%), worst `34.3 -> 17.6 ms` (−48.8%). Average FPS: `140.8 / 144.2 / 143.4` (`cpu=1.30 / 1.36 / 1.06`).
+  - Peak private memory delta: `+0.14 to +0.23 GB` (`18.18 -> 18.32 / 18.41 GB`).
+  - Verified win; `DfAtlasKeep=1` + `DfAtlasStartPeak=1` join the recommended stack.
+
 <a id="uploadmemorykeep"></a>
 
 ### Upload memory kept between streaming bursts (`UploadMemoryKeep`)

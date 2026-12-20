@@ -27,6 +27,11 @@
 //
 // Found by bytes: the deferred renderer's call (the capture flag of the view, the scene's manager, the call) and, inside
 // the called function, the pool's field with the vtable slots of AddRef. Start-up install, then live.
+//
+// LoadingShadowPoolKeep (optional): keep one extra reference from the last ordinary world draw. We cannot
+// take it from g_pool at a later frame end: the manager may already have let go. On a loading freeze carry
+// that reference over pool cleanups and preview draws. Release it BEFORE the first world Initialize after
+// fade-to-game. Only the engine chooses a compatible free texture. Never restore a manager or page metadata.
 #include "common.h"
 
 #include <atomic>
@@ -47,6 +52,11 @@ constexpr size_t kPoolField = 11;
 constexpr char kDrop[] = "48 8B 1F 48 8B 8B ?? ?? 00 00 48 85 C9 74 ?? 4C 89 B3 ?? ?? 00 00 48 8B 01 FF 50 38";
 constexpr size_t kDropField = 6, kDropField2 = 18;
 constexpr size_t kAddRef = 0x30 / 8, kRelease = 0x38 / 8;
+// SetPhysicalPoolSize: manager's pool -> GetDesc, compare width, height and layer count, then
+// construct a single-mip, single-sample R32_UINT descriptor on mismatch.
+constexpr char kExtent[] = "48 8B 89 ?? ?? 00 00 48 85 C9 74 ?? 48 8B 01 FF 50 10 39 58 2C 75 ?? 8B 4D 73 39 48 30";
+constexpr char kLayers[] = "48 8B 8F ?? ?? 00 00 48 8B 01 FF 50 10 0F B7 48 36 41 3B CF";
+constexpr char kPageFormat[] = "66 C7 45 12 1C 00 48 89 5D 03 66 44 89 7D 0D 66 C7 45 0F 01 01";
 
 using InitializeFn = void (*)(void* array, void* graph, void* manager, bool enabled, bool capture);
 using RefFn = uint32_t (*)(void* target);
@@ -100,8 +110,112 @@ void* GiveBack()
 }
 
 
+double TicksMs(int64_t ticks);
+uint32_t Disp32(const uint8_t* p);
+
+bool g_loadLayout = false;
+std::atomic<bool> g_loadOn{false}, g_observe{false}, g_drain{false};
+std::atomic<int> g_loadMode{0};
+bool (*g_preDraw)() = &DrawBehindLoadingScreenActive;  // the self-test swaps it
+uint32_t g_lastFade = 0;  // render thread
+uint32_t g_preDrawLoggedFade = UINT32_MAX;  // render thread
+uint32_t (*g_fades)(bool*) = &FadeToGameCalls;
+constexpr uint64_t kLoadMs = 5000, kLoadMsLong = 15000;
+uint64_t LoadTimeoutMs() { return g_loadMode.load(std::memory_order_relaxed) >= 2 ? kLoadMsLong : kLoadMs; }
+struct LoadSlot {
+    void* texture = nullptr;
+    uint32_t frame = 0, fade = 0, mib = 0;
+    uint64_t since = 0;
+    bool pending = false, frozen = false;
+};
+LoadSlot g_load;
+SRWLOCK g_loadLock = SRWLOCK_INIT;  // slot only. No calls into the engine under this lock.
+
+bool Room(uint64_t used, uint64_t budget)
+{
+    return used && budget > used && budget - used >= (2048ull << 20);
+}
+
+uint32_t PageMiB(void* target)
+{
+    using DescFn = const uint8_t* (*)(void*);
+    const auto desc = (*reinterpret_cast<DescFn**>(target))[0x10 / 8](target);
+    if (!desc) return 0;
+    const auto w = Disp32(desc + 0x2C), h = Disp32(desc + 0x30);
+    uint16_t layers;
+    memcpy(&layers, desc + 0x36, 2);
+    if (!w || !h || w > 16384 || h > 16384 || !layers || layers > 2) return 0;
+    const uint64_t bytes = uint64_t(w) * h * layers * 4;
+    return bytes <= (512ull << 20) ? static_cast<uint32_t>((bytes + 1048575) >> 20) : 0;
+}
+
+// Game thread. A named menu alone never extends a hold. Some interiors unfreeze before
+// fade-to-game, so wait for the fade counter even if the freeze ends first.
+void LoadFrame(bool on, bool frozen, uint32_t frame, uint32_t fade, uint64_t now)
+{
+    void* drop = nullptr;
+    AcquireSRWLockExclusive(&g_loadLock);
+    const bool start = frozen && !g_load.frozen;
+    if (!on || (g_load.pending ? now - g_load.since >= LoadTimeoutMs() || start : frame - g_load.frame > kMaxHoldFrames)) {
+        drop = g_load.texture;
+        g_load = {};
+    }
+    if (on && start) {
+        g_load.pending = true;
+        g_load.fade = fade;
+        g_load.since = now;
+    }
+    g_load.frozen = on && frozen;
+    ReleaseSRWLockExclusive(&g_loadLock);
+    if (drop) Ref(drop, kRelease);
+}
+
+// Render thread. A capture takes its own short reference before we release an ordinary frame's.
+// In mode 2, DrawBehindLoadingScreen (preDraw) also borrows the held texture without dropping pending state,
+// so it reuses the world's pool instead of allocating a second 256 MiB copy, then RememberWorld re-holds it.
+LoadSlot BeforeView(bool capture, uint32_t fade, bool preDraw = false, bool* keptPending = nullptr)
+{
+    if (keptPending) *keptPending = false;
+    LoadSlot offer;
+    void* drop = nullptr;
+    const uint64_t now = GetTickCount64();
+    AcquireSRWLockExclusive(&g_loadLock);
+    const bool expired = g_load.pending && now - g_load.since >= LoadTimeoutMs();
+    if (preDraw && !capture && g_load.pending && !expired && fade == g_load.fade && g_load.texture) {
+        offer = g_load;
+        drop = g_load.texture;
+        g_load.texture = nullptr;
+        if (keptPending) *keptPending = true;
+    } else if (!g_load.pending || expired || (!capture && fade != g_load.fade)) {
+        if (g_load.pending && !expired && fade == g_load.fade + 1) offer = g_load;
+        drop = g_load.texture;
+        g_load.texture = nullptr;
+        g_load.pending = false;
+    }
+    ReleaseSRWLockExclusive(&g_loadLock);
+    if (drop) Ref(drop, kRelease);
+    return offer;
+}
+
+void RememberWorld(void* target, bool allowPending = false)
+{
+    const uint32_t mib = PageMiB(target);
+    if (!mib) return;
+    Ref(target, kAddRef);
+    AcquireSRWLockExclusive(&g_loadLock);
+    const bool keep = g_loadOn.load() && (allowPending || !g_load.pending) && !g_load.texture;
+    if (keep) {
+        g_load.texture = target;
+        g_load.mib = mib;
+        g_load.frame = g_frame.load();
+    }
+    ReleaseSRWLockExclusive(&g_loadLock);
+    if (!keep) Ref(target, kRelease);
+}
+
 void InitializeHook(void* array, void* graph, void* manager, bool enabled, bool capture)
 {
+    const bool on = g_loadOn.load(std::memory_order_relaxed);
     if (capture) {
         if (g_pool && manager == g_manager && PoolOf(manager) == g_pool) {
             g_changed = true;
@@ -113,10 +227,17 @@ void InitializeHook(void* array, void* graph, void* manager, bool enabled, bool 
                 g_kept.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        if (on) BeforeView(true, 0);
         g_orig(array, graph, manager, enabled, capture);
         return;
     }
     void* const held = GiveBack();  // also with the key switched off meanwhile
+    const uint32_t fade = on || g_observe.load(std::memory_order_relaxed) ? g_fades(nullptr) : g_lastFade;
+    const auto offer = on ? BeforeView(false, fade, false, nullptr) : LoadSlot{};
+    const bool report = fade != g_lastFade;
+    g_lastFade = fade;
+    const bool owned = offer.texture && PoolOf(manager) == offer.texture;
+    const int64_t start = report ? Now() : 0;
     if (g_changed) {
         g_changed = false;
         const int64_t t0 = Now();
@@ -127,8 +248,16 @@ void InitializeHook(void* array, void* graph, void* manager, bool enabled, bool 
     } else {
         g_orig(array, graph, manager, enabled, capture);
     }
+    const int64_t elapsed = report ? Now() - start : 0;
     g_manager = manager;
     g_pool = PoolOf(manager);
+    if (report) {
+        const char* result = !on ? "off" : !offer.texture ? "none" : owned ? "owned" :
+                             g_pool == offer.texture ? "matched" : "miss";
+        Log("[loadshadow] fade %u: %s, init %.3f ms, offered %u MiB, held %llu ms", fade, result,
+            TicksMs(elapsed), offer.texture ? offer.mib : 0u, offer.texture ? GetTickCount64() - offer.since : 0ull);
+    }
+    if (on && enabled && g_pool) RememberWorld(g_pool, false);
     if (held && g_pool == held) g_back.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -177,6 +306,17 @@ const char* CaptureShadowPoolFind(const GameModule& game, CaptureShadowPoolSites
     out->call = site;
     out->initialize = target;
     out->field = field;
+    // A mismatch disables only the loading extension. The map fix needs no descriptor access.
+    uint8_t* const resize = RipTarget(pool, 1, 5);
+    if (game.text.Contains(resize) && game.text.end - resize >= 0x180) {
+        const Section body{resize, resize + 0x180};
+        const auto extent = FindAll(body, ParsePattern(kExtent));
+        const auto layers = FindAll(body, ParsePattern(kLayers));
+        const auto format = FindAll(body, ParsePattern(kPageFormat));
+        out->loadLayout = extent.size() == 1 && layers.size() == 1 && format.size() == 1 &&
+            extent[0] < layers[0] && layers[0] < format[0] && PrimaryFunction(game, format[0]) == resize &&
+            Disp32(extent[0] + 3) == field && Disp32(layers[0] + 3) == field;
+    }
     return nullptr;
 }
 
@@ -229,6 +369,7 @@ bool InstallCaptureShadowPool(bool beforeGameCode)
         Log("[capshadow] CaptureShadowPoolKeep not installed: could not write the call");
         return false;
     }
+    g_loadLayout = s.loadLayout;
     g_installed = true;
     Log("[capshadow] CaptureShadowPoolKeep installed: shadow map set-up exe+0x%llX, its call exe+0x%llX, page texture at +0x%X of the cache",
         static_cast<unsigned long long>(s.initialize - game.base), static_cast<unsigned long long>(s.call - game.base), s.field);
@@ -243,14 +384,42 @@ void SetCaptureShadowPool(int mode)
 }
 
 
+// Monitor thread, once per second. Require a real dedicated-memory sample and the frame/fade hooks.
+void SetLoadingShadowPool(int mode, bool allowed, bool observe)
+{
+    if (!g_installed) return;
+    if (mode < 0) mode = 0;
+    if (mode > 2) mode = 2;
+    bool hooked = false;
+    FadeToGameCalls(&hooked);
+    g_observe = observe && hooked;
+    uint64_t used = 0, budget = 0;
+    const bool requested = mode != 0;
+    const bool on = requested && allowed && g_loadLayout && g_mode.load() && hooked &&
+        GameGpuMemoryKind() == GpuMemoryKind::Dedicated && LatestGameVram(&used, &budget) && Room(used, budget);
+    static int wantedMode = 0;
+    const int prevMode = g_loadMode.exchange(on ? mode : 0, std::memory_order_relaxed);
+    const bool wasOn = g_loadOn.exchange(on);
+    if (wasOn && !on) g_drain = true;
+    if (wasOn != on || prevMode != (on ? mode : 0) || wantedMode != mode) {
+        Log("[loadshadow] LoadingShadowPoolKeep %d, requested %d, layout %d, fade %d, allowed %d, spare %llu MiB",
+            on ? mode : 0, mode, int(g_loadLayout), int(hooked), int(allowed), budget > used ? (budget - used) >> 20 : 0ull);
+        wantedMode = mode;
+    }
+}
+
 // game thread, every frame's end (NpcCreationPacing's frame hook; without it the texture is held until the next world view)
 void CaptureShadowPoolFrameEnd()
 {
     if (!g_installed && !g_orig) return;
     const uint32_t frame = g_frame.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (!g_held.load(std::memory_order_relaxed)) return;
+    const bool on = g_loadOn.load();
+    const bool drain = g_drain.load() && g_drain.exchange(false);
+    if (!on && !drain && !g_held.load(std::memory_order_relaxed)) return;
     int32_t named = 0, mode = 0;
     const bool loading = g_freezeOf(&named, &mode) && mode == 1 && named == 0;
+    if (on || drain) LoadFrame(on && !drain, loading, frame, g_fades(nullptr), GetTickCount64());
+    if (!g_held.load(std::memory_order_relaxed)) return;
     if (!loading && static_cast<int32_t>(frame - g_heldFrame.load(std::memory_order_relaxed)) <= static_cast<int32_t>(kMaxHoldFrames)) return;
     if (GiveBack()) (loading ? g_earlyLoad : g_early).fetch_add(1, std::memory_order_relaxed);
 }
@@ -284,7 +453,20 @@ FakeTexture g_tex[8];
 int g_tMade = 0, g_tDestroyed = 0;
 uint32_t FakeAddRef(void* t) { return static_cast<uint32_t>(++static_cast<FakeTexture*>(t)->refs); }
 uint32_t FakeRelease(void* t) { return static_cast<uint32_t>(--static_cast<FakeTexture*>(t)->refs); }
-void* g_tVtable[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, reinterpret_cast<void*>(&FakeAddRef), reinterpret_cast<void*>(&FakeRelease)};
+const uint8_t* FakeDesc(void* t)
+{
+    static uint8_t desc[0x38]{};
+    const uint32_t w = 8192, h = static_cast<uint32_t>(static_cast<FakeTexture*>(t)->size) * 32;
+    memcpy(desc + 0x2C, &w, 4);
+    memcpy(desc + 0x30, &h, 4);
+    desc[0x36] = 1;
+    return desc;
+}
+uint32_t g_tFade = 0;
+uint32_t FakeFades(bool*) { return g_tFade; }
+bool g_tPreDraw = false;
+bool FakePreDraw() { return g_tPreDraw; }
+void* g_tVtable[8] = {nullptr, nullptr, reinterpret_cast<void*>(&FakeDesc), nullptr, nullptr, nullptr, reinterpret_cast<void*>(&FakeAddRef), reinterpret_cast<void*>(&FakeRelease)};
 int g_tWorldSize = 256;
 int g_tFreezeMode = 0, g_tNamed = 0;
 bool FakeFreeze(int32_t* named, int32_t* mode)
@@ -419,6 +601,91 @@ int CaptureShadowPoolTestLogic()
     CaptureShadowPoolFrameEnd();
     world(a);
     if (g_held || g_longFrames != 1 || g_early + g_earlyLoad != 0 || g_back != 1) fail |= 131072;
+    // Last world -> clean loading freeze -> manager teardown and smaller preview -> fade.
+    reset(1);
+    g_fades = &FakeFades;
+    g_tFade = g_lastFade = 0;
+    g_loadOn = true;
+    g_tWorldSize = 512;
+    world(a);
+    FakeTexture* const full = pool(a);
+    g_tFreezeMode = 1;
+    CaptureShadowPoolFrameEnd();
+    FakeInitialize(nullptr, nullptr, a, false, false);
+    g_tWorldSize = 256;
+    world(b);
+    g_tFreezeMode = 0;
+    for (int i = 0; i < 8; ++i) CaptureShadowPoolFrameEnd();
+    if (!g_load.pending || g_load.texture != full || full->refs != 2 || g_load.mib != 512 || pool(b) == full) fail |= 262144;
+    ++g_tFade;
+    g_tWorldSize = 512;
+    world(b);
+    if (g_load.pending || pool(b) != full || full->refs != 3 || g_tMade != 2) fail |= 524288;
+    // Ordinary capture logic still owns just one extra reference during a map draw.
+    capture(b);
+    if (g_load.texture || g_held != full || full->refs != 2) fail |= 1048576;
+    world(b);
+    g_tFreezeMode = g_tNamed = 1;
+    for (uint32_t i = 0; i <= kMaxHoldFrames; ++i) CaptureShadowPoolFrameEnd();
+    if (g_load.texture || full->refs != 2 || g_load.pending) fail |= 2097152;
+    world(b);
+    g_tNamed = 0;
+    CaptureShadowPoolFrameEnd();
+    LoadFrame(true, true, g_frame.load(), g_tFade, g_load.since + kLoadMs);
+    if (g_load.texture || full->refs != 2 || g_load.pending) fail |= 4194304;
+    world(b);
+    g_loadOn = false;
+    g_drain = true;
+    CaptureShadowPoolFrameEnd();
+    if (g_load.texture || full->refs != 2 || g_drain) fail |= 8388608;
+    full->size = 513;
+    if (PageMiB(full) || Room(0, 0) || Room(10, 9) || Room(1, 2048ull << 20) ||
+        !Room(1024ull << 20, 3072ull << 20)) fail |= 16777216;
+    // Mode 2: DrawBehindLoadingScreen reuses the held pool without losing pending state, and timeout is 15 s.
+    reset(1);
+    g_fades = &FakeFades;
+    g_preDraw = &FakePreDraw;
+    g_tPreDraw = false;
+    g_tFade = g_lastFade = 0;
+    g_loadMode = 2;
+    g_loadOn = true;
+    g_tWorldSize = 512;
+    world(a);
+    FakeTexture* const held2 = pool(a);
+    g_tFreezeMode = 1;
+    CaptureShadowPoolFrameEnd();  // arms pending, holds held2
+    FakeInitialize(nullptr, nullptr, a, false, false);  // teardown
+    // Preview draw without preDraw still leaves held2 untouched.
+    g_tWorldSize = 256;
+    world(b);
+    if (!g_load.pending || g_load.texture != held2 || held2->refs != 2 || pool(b) == held2) fail |= (1 << 25);
+    // Mode 2 now keeps held2 intact even when preDraw is true (DrawBehindLoadingScreen returns 0.003 ms/miss),
+    // and only raises the expiry timeout from 5 s to 15 s.
+    g_tPreDraw = true;
+    g_tWorldSize = 512;
+    world(b);
+    if (!g_load.pending || g_load.texture != held2 || held2->refs != 2) fail |= (1 << 26);
+    // Long loading screen: 5500 ms still held in mode 2, expired at 15000 ms; mode 1 still expires at 5000 ms.
+    g_tPreDraw = false;
+    LoadFrame(true, true, g_frame.load(), g_tFade, g_load.since + kLoadMs + 500);
+    if (!g_load.pending || g_load.texture != held2) fail |= (1 << 27);
+    LoadFrame(true, true, g_frame.load(), g_tFade, g_load.since + kLoadMsLong);
+    if (g_load.pending || g_load.texture || held2->refs != 1) fail |= (1 << 28);
+    g_loadMode = 1;
+    g_tFreezeMode = 0;
+    CaptureShadowPoolFrameEnd();
+    world(b);
+    g_tFreezeMode = 1;
+    CaptureShadowPoolFrameEnd();
+    if (!g_load.pending || !g_load.texture) fail |= (1 << 29);
+    LoadFrame(true, true, g_frame.load(), g_tFade, g_load.since + kLoadMs);
+    if (g_load.pending || g_load.texture) fail |= (1 << 29);
+    g_preDraw = &DrawBehindLoadingScreenActive;
+    g_tPreDraw = false;
+    g_loadMode = 0;
+    g_loadOn = false;
+    g_fades = &FadeToGameCalls;
+    g_lastFade = 0;
     reset(0);
     g_freezeOf = &ReadMenuFreeze;
     g_orig = nullptr;

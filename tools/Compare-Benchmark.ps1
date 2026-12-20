@@ -65,7 +65,10 @@ $starts = @(@($baseRuns) + @($testRuns) | ForEach-Object { if ($_.start) { $_.st
 if ($starts.Count -gt 1) { $md.Add('- **Note: the runs started differently** (`-Start fresh` = new game with the default character, `continue` = a save; runs from before 2026-10-04 15:30 are `continue`). Character, quest state and NPCs differ, so small differences are not meaningful.') }
 $profs = @(@($baseRuns) + @($testRuns) | ForEach-Object { if ($_.profile -and $_.profile.name) { $_.profile.name } else { 'cpu' } } | Select-Object -Unique)
 if ($profs.Count -gt 1) { $md.Add("- **Note: the runs used different display profiles** ($($profs -join ', ')): resolution, upscaler and frame generation differ, so fps and GPU ms are not comparable (the default changed from ``cpu`` to ``small`` on 2026-10-06).") }
-$restarted = @(@($baseRuns) + @($testRuns) | Where-Object { ($_.PSObject.Properties['comparable'] -and -not $_.comparable -and -not $_.PSObject.Properties['notComparable']) -or ($_.restarts -and [int]$_.restarts -gt 0) } | ForEach-Object label)
+$unchecked = @(@($baseRuns) + @($testRuns) | ForEach-Object { Scenes $_ } |
+    Where-Object { $_.captureCheck.status -in 'invalid','suspect','multiple' } | ForEach-Object id | Sort-Object -Unique)
+if ($unchecked.Count) { $md.Add("- **Timing comparison withheld** for $($unchecked -join ', '). Check the capture warnings and game tick rates in each report.") }
+$restarted = @(@($baseRuns) + @($testRuns) | Where-Object { ($_.PSObject.Properties['comparable'] -and -not $_.comparable -and -not $_.PSObject.Properties['notComparable'] -and -not $_.invalidCaptures) -or ($_.restarts -and [int]$_.restarts -gt 0) } | ForEach-Object label)
 # create loop in a measured scene (2026-11-01, Waterfront rule; Run-Benchmark.ps1 "createLoop")
 $looped = @(@($baseRuns) + @($testRuns) | Where-Object { $_.PSObject.Properties['notComparable'] } | ForEach-Object { "$($_.label) ($(@($_.notComparable) -join '; '))" })
 if ($looped.Count) { $md.Add("- **Not comparable: $($looped -join ', ')**: an actor was created again and again during the measured scene (docs\benchmark.md ""Waterfront rule""): repeat those runs in a freshly launched game.") }
@@ -83,6 +86,7 @@ if ($bs -and $ts) {
 
 # ---- performance
 function Cell($id, [scriptblock]$get, [bool]$higherIsBetter, [string]$fmt = '0.0') {
+    if ($unchecked -contains $id) { return '-' }
     $b = @($baseRuns | ForEach-Object { Scenes $_ | Where-Object { $_.id -eq $id } | ForEach-Object $get })
     $t = @($testRuns | ForEach-Object { Scenes $_ | Where-Object { $_.id -eq $id } | ForEach-Object $get })
     $mb = Median $b; $mt = Median $t
@@ -97,7 +101,7 @@ $ids = @(Scenes $baseRuns[0] | ForEach-Object id | Where-Object { $id = $_; Scen
 $steady = @(Scenes $baseRuns[0] | Where-Object { $ids -contains $_.id -and $_.type -ne 'door' })
 if ($steady.Count) {
     $md.Add('## Scenes'); $md.Add('')
-    $md.Add('`~` = within noise (' + $NoisePct + '% or the run-to-run spread). ms values are CPU time per frame on that thread.'); $md.Add('')
+    $md.Add('`~` = within noise (' + $NoisePct + '% or the run-to-run spread). Thread times are CPU ms per present.'); $md.Add('')
     $md.Add('| Scene | fps | 1% low | worst ms | hitch ms | Render ms | RHI ms | Game ms | GPU ms |'); $md.Add('|---|---|---|---|---|---|---|---|---|')
     foreach ($s in $steady) {
         $md.Add(('| {0} | {1} | {2} | {3} | {8} | {4} | {5} | {6} | {7} |' -f $s.id,
@@ -110,10 +114,12 @@ if ($steady.Count) {
 $doors = @(Scenes $baseRuns[0] | Where-Object { $ids -contains $_.id -and $_.type -eq 'door' })
 if ($doors.Count) {
     $md.Add('## Door transitions'); $md.Add('')
-    $md.Add('| Transition | arrive s | stall ms | frames >100 ms | after: hitch ms | after: 1% low | after: fps |'); $md.Add('|---|---|---|---|---|---|---|')
+    $md.Add('Arrival marks detection of the player at the destination. The loading screen can still cover frames counted after arrival.'); $md.Add('')
+    $md.Add('| Transition | arrive s | stall ms | frames >100 ms | after: worst ms | after: hitch ms | after: 1% low | after: fps |'); $md.Add('|---|---|---|---|---|---|---|---|')
     foreach ($s in $doors) {
-        $md.Add(('| {0} | {1} | {2} | {3} | {4} | {5} | {6} |' -f $s.id,
+        $md.Add(('| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} |' -f $s.id,
             (Cell $s.id { $_.arriveSec } $false '0.00'), (Cell $s.id { $_.longestGapMs } $false '0'), (Cell $s.id { $_.over100 } $false '0'),
+            (Cell $s.id { $_.afterWorstMs } $false),
             (Cell $s.id { $_.afterHitchMs } $false '0'), (Cell $s.id { $_.afterLow1 } $true), (Cell $s.id { $_.afterFps } $true)))
     }
     $md.Add('')

@@ -66,6 +66,24 @@ static void BufferFloorRun(const GameModule& game)
         BufferFloorTestVram(15419, 5000);
         Check(reserve(S18, scene) == S18 && reserve(S21, scene) == S21, "bufferfloor: budget not known at the crossing: off for the session");
     }
+    {   // Same sequence as the west gate. Exercise the real reserve thunk, including the stride result.
+        alignas(16) static uint8_t scene[0x400] = {};
+        BufferFloorTestKeys(1, 0, 11229, 3893);
+        start(scene);
+        SetGpuSceneAvoidPeakShrink(false);
+        Check(reserve(S22, scene) == S22 && reserve(S18, scene) == S18, "peak shrink: establish peak and shrink to 12 MiB");
+        Check(reserve(S20, scene) == S22 && reserve(S20, scene) == S20, "peak shrink off: a repeated 48 MiB request gets 192 then 48");
+        SetGpuSceneAvoidPeakShrink(true);
+        Check(reserve(S18, scene) == S18 && reserve(S20, scene) == S20 && reserve(S20, scene) == S20,
+              "peak shrink on: 12 to 48 MiB directly, stable on repeat");
+        Check(reserve(S21, scene) == S22 && reserve(S21, scene) == S22,
+              "peak shrink: above a quarter still goes to the peak and stays there");
+        Check(reserve(S19, scene) == S19 && reserve(S20, scene) == S20,
+              "peak shrink: normal shrink still works, later growth rechecked");
+        SetGpuSceneKeepCapacityEnabled(false);
+        Check(reserve(S21, scene) == S21 && reserve(S20, scene) == S20, "peak shrink: parent off respects requested sizes");
+        SetGpuSceneKeepCapacityEnabled(true);
+    }
     {   // On: the floor, the hold, the shrink, the way back
         alignas(16) static uint8_t scene[0x400] = {};
         BufferFloorTestKeys(1, 1, 15419, 5000);
@@ -77,6 +95,8 @@ static void BufferFloorRun(const GameModule& game)
         Check(reserve(S20, scene) == S22, "bufferfloor: need at a quarter: held (GpuSceneKeepCapacity alone would shrink here)");
         Check(reserve(S19, scene) == S19, "bufferfloor: under that (an interior): shrinks as before");
         Check(reserve(S20, scene) == S22, "bufferfloor: and back: straight to the floor's size");
+        Check(reserve(S20, scene) == S22, "peak shrink: an active instance floor still holds the peak at a quarter");
+        SetGpuSceneAvoidPeakShrink(false);
     }
     {   // Above the floor: the game's way
         alignas(16) static uint8_t scene[0x400] = {};
@@ -84,6 +104,27 @@ static void BufferFloorRun(const GameModule& game)
         start(scene);
         Check(reserve(S22, scene) == S22, "bufferfloor: a first need of 2^22: as asked");
         Check(reserve(S23, scene) == S23, "bufferfloor: a need above the floor grows the game's way");
+    }
+    {   // GpuSceneKeepFloorMB: 12 GB card holds 48 MiB across interior drops when >= 2 GiB spare, releases when tight/off.
+        alignas(16) static uint8_t scene[0x400] = {};
+        BufferFloorTestKeys(0, 0, 11229, 3893);
+        start(scene);
+        SetGpuSceneAvoidPeakShrink(true);
+        GpuSceneKeepFloorTestVram(11229, 6000);
+        SetGpuSceneKeepFloorMB(64, true);
+        Check(reserve(S20, scene) == S20, "gpukeepfloor: starts at 2^20 slots");
+        Check(reserve(S18, scene) == S20, "gpukeepfloor: interior 12 MiB held at 2^20 slots");
+        Check(reserve(S23, scene) == S23, "gpukeepfloor: grows to 2^23 normally");
+        Check(reserve(S18, scene) == S20, "gpukeepfloor: 2^23 shrinks once to 2^20 floor (not 2^18)");
+        GpuSceneKeepFloorTestVram(11229, 10000);  // only 1229 MiB spare < 2048 MiB
+        SetGpuSceneKeepFloorMB(64, true);
+        Check(reserve(S18, scene) == S18, "gpukeepfloor: tight VRAM releases floor to 2^18");
+        GpuSceneKeepFloorTestVram(11229, 6000);
+        SetGpuSceneKeepFloorMB(64, false);
+        Check(reserve(S20, scene) == S20 && reserve(S18, scene) == S18, "gpukeepfloor: relief disallowed releases floor");
+        SetGpuSceneKeepFloorMB(0, true);
+        GpuSceneKeepFloorTestVram(-1, 0);
+        SetGpuSceneAvoidPeakShrink(false);
     }
     BufferFloorTestKeys(0, 0, -1, 0);
     VirtualFree(mem, 0, MEM_RELEASE);
