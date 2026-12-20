@@ -274,13 +274,14 @@ void* RdgFindFreeHook(uint8_t* pool, void** out, const uint8_t* desc, const wcha
     uint8_t fmt = 0, mips = 0;
     __try {
         if (desc) {
+            // Verified against the FRHITextureCreateDesc consumer at exe+0x26DC276 (build 19115871).
             memcpy(&flags, desc + 0x00, 8);
-            memcpy(&w, desc + 0x2C, 4);
-            memcpy(&h, desc + 0x30, 4);
-            memcpy(&depth, desc + 0x34, 2);
-            memcpy(&arr, desc + 0x36, 2);
-            fmt = desc[0x38];
-            mips = desc[0x39];
+            memcpy(&w, desc + 0x24, 4);
+            memcpy(&h, desc + 0x28, 4);
+            memcpy(&depth, desc + 0x2C, 2);
+            memcpy(&arr, desc + 0x2E, 2);
+            mips = desc[0x30];
+            fmt = desc[0x33];
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     void* const made = out ? *out : nullptr;
