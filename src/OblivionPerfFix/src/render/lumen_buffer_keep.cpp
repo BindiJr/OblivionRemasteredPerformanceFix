@@ -60,12 +60,17 @@ std::atomic<uint64_t> g_calls[4]{}, g_kept[4]{}, g_jumped[4]{}, g_grown[4]{}, g_
 
 uint64_t ExistingBytes(void** outPooledBuffer, uint32_t alignBytes)
 {
-    if (!outPooledBuffer) return 0;
-    const uint8_t* const buf = static_cast<const uint8_t*>(*outPooledBuffer);
-    if (!buf) return 0;
-    // Matches exe+0x270CBAD: desc.BytesPerElement (+0x10) * desc.NumElements (+0x14).
-    const uint32_t bpe = *reinterpret_cast<const uint32_t*>(buf + 0x10);
-    const uint32_t num = *reinterpret_cast<const uint32_t*>(buf + 0x14);
+    if (!outPooledBuffer || alignBytes == 0) return 0;
+    uint32_t bpe = 0, num = 0;
+    __try {
+        const uint8_t* const buf = static_cast<const uint8_t*>(*outPooledBuffer);
+        if (!buf) return 0;
+        // Matches exe+0x270CBAD: desc.BytesPerElement (+0x10) * desc.NumElements (+0x14).
+        memcpy(&bpe, buf + 0x10, sizeof bpe);
+        memcpy(&num, buf + 0x14, sizeof num);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
     if (bpe == 0 || bpe != alignBytes || num == 0) return 0;
     return static_cast<uint64_t>(bpe) * static_cast<uint64_t>(num);
 }
@@ -204,9 +209,28 @@ bool InstallLumenBufferKeep(bool beforeGameCode, int mode)
     }
     FlushInstructionCache(GetCurrentProcess(), g_tramp, 64);
 
+    // Preflight all rel32 offsets and save original targets before patching any site.
+    uint8_t* sites[4] = {};
+    uint8_t origRel[4][4] = {};
     for (int i = 0; i < 4; ++i) {
-        if (!RedirectCall(game.base + siteRva[i], g_tramp + i * 16))
-            return Fail("call redirect out of range or write failed");
+        sites[i] = game.base + siteRva[i];
+        const int64_t rel = (g_tramp + i * 16) - (sites[i] + 5);
+        if (rel != static_cast<int32_t>(rel)) {
+            FreeOwnCode(g_tramp); g_tramp = nullptr;
+            return Fail("call redirect out of range");
+        }
+        memcpy(origRel[i], sites[i] + 1, 4);
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        if (!RedirectCall(sites[i], g_tramp + i * 16)) {
+            for (int k = i - 1; k >= 0; --k)
+                WriteCode(sites[k] + 1, std::span<const uint8_t>(origRel[k], 4));
+            FreeOwnCode(g_tramp); g_tramp = nullptr;
+            g_origStruct = nullptr;
+            g_origByte = nullptr;
+            return Fail("call redirect write failed (rolled back)");
+        }
     }
 
     g_stats.store(mode == 2, std::memory_order_relaxed);

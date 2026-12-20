@@ -3109,6 +3109,42 @@ and ranks the windows (per benchmark scene with `--run`).
 - **UE4SS Lua mods can grow the game's memory over time.** In our test harness unpatched UE4SS 3.0.1 kept about 1 GB/h of Lua
   wrapper objects; the benchmark build includes a fix for that leak. The game itself does not leak: no object build-up and no frame-rate drift over 105 minutes.
 
+## Post-5eb5b14 verification and 1440p rain findings (2026-12-19)
+
+Measured on Ryzen 7 9850X3D + RTX 4070 SUPER 12 GB (driver 32.0.16.1088, build 19115871, `build\dfatlas\OblivionPerfFix.dll` `67E4C7EC…` on checkpoint `5eb5b14`).
+
+- **Door transitions (`otrace-20261219-201818-full`, `cheydinhal`, `profile small`, 1 ms fast stacks, `rev=0`):**
+  - `loadFades(7)` = **237.6 ms** (mean 33.9 ms, **-51.1%** vs 485.6 ms baseline), `allFades(10)` = 283.0 ms, `doorWorst` = **581.5 ms**, `>50` = **42**, `>100` = 27, 141.9 FPS.
+  - All 15 longest `>100 ms` frames (581–1,021 ms) occurred 1.0–2.9 s *before* fade-in behind the opaque loading screen. Every visible fade-in was 11–38 ms except `west-gate/enter` (55.3 ms).
+  - Active stack all fired cleanly: `LoadingShadowPoolKeep=2` 9/9 matched (0.03–0.13 ms, incl. fade 9 at 4,969 ms), `DfAtlasStartPeak=1` + `DfAtlasKeep=1` kept 6,480 frames (max resize 6.9 ms), `TransientHeapKeepMB=512` 0 `CreateHeap` samples (was 41), `UpdateLumenMeshCards` 1/244 (0.4%, was 44).
+  - Remaining 244 RT samples inside matched fade-ins: `CreateCommittedResource` 88 (36.1%: 20× RDG pool, 18× `GPUScene.Update`), `OtherRT` 59 (24.2%), `Idle/Wait` 38 (15.6%), `WaitLumenSceneTask` 28 (11.5%), `CreatePlacedResource` 13 (5.3%), `UpdateAllPrimitiveSceneInfos` 12 (4.9%).
+
+- **Open-world riding (`ride-20261219-203126-trace`, `challenges`, `profile small`, 2 ms fast stacks):**
+  - `ride-track-fly`: 101.9 FPS, 1% low 75.2, worst 28.3 ms, 0 hitches (Game 3.70, Render 2.95, RHI 3.31, IO 165.7 MB/s).
+  - `ride-track-gallop`: 104.7 FPS, 1% low 79.8, worst 23.2 ms, 0 hitches (Game 4.09, Render 3.01, RHI 3.23, IO 171.0 MB/s).
+
+- **NPC arrival burst (`npcburst-20261219-204719-trace`, `npcburst`, `profile small`, 2 ms fast stacks):**
+  - `peryite-flight`: 94.7 FPS, 1% low 71.5, worst 62.1 ms, 1 isolated hitch (51.6 ms; `FRDGBuilder::Execute` wait at `f16322`), Game 2.71 ms, 0 NPC burst hitches.
+
+- **1440p rain GPU cost (`native-nofg`: 2560×1440 borderless, FSR3 Performance / 1280×720 internal, HWRT Lumen `LightingMode=3`, `sg.*=3`, FG off):**
+  - Baseline (`rain-20261219-210352-native-nofg`): Fog costs ~0.00 ms; Rain costs **+2.41 ms** in `leyawiin-forest` (15.82 → 18.23 ms) and **+2.81 ms** at `leyawiin-gate` (13.83 → 16.64 ms).
+  - Coarse CVar isolation (`rainiso-20261219-211315`, `rainiso2-20261219-214411`): `r.Lumen.Reflections.Allow=0` cut the gate rain delta from **+2.77 ms → +0.57 ms (-79.4%; +13.5 FPS / +23.6% in rain)**; `fx.NiagaraAllowGPUParticles=0` accounted for ~0.28 ms and `r.VolumetricFog=0` ~0.2–0.4 ms; `r.VolumetricCloud=0`, `r.Lumen.DiffuseIndirect.Allow=0`, `r.Water.SingleLayer=0`, `r.SkyAtmosphere=0`, and `r.Fog=0` did not reduce the rain delta.
+  - Sub-CVar isolation (`lumrefl-20261219-220939`; note Steam had inherited Nsight Capture's HUD during this sweep, so relative deltas were confirmed clean afterwards): `BucketMaterials=0` (+3.4–3.9 ms), `ScreenTraces=0` (+1.4–1.9 ms), and `TraceCompaction.WaveOps=0` were all slower (game defaults are optimal); `Retrace.HitLighting=0`, `Retrace.FarField=0`, and `HiResSurface=0` were negligible; `MaxRoughnessToTrace=0.2` with foliage left at 0.4 did not help while `MaxRoughnessToTraceForFoliage=0.2` cut the delta sharply, confirming wet **foliage** is the roughness cliff.
+  - Clean non-Nsight confirmation (`lrconf-20261219-223659`, Steam restarted, HUD gone, `inv=0` on `radc`/`ds2radc`/`ds2fol2`/`combo`/`base2`, quiet CPU 0.53–1.19 cores):
+
+| Run | `DownsampleFactor` / `RadianceCache` / `ForFoliage` | Forest Clear | Forest Rain | F-Delta | Gate Clear | Gate Rain | G-Delta |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `base1` | `1 / 0 / 0.4` | 16.07 | 18.61 | +2.54 | 13.75 | *(inv)* | — |
+| `base2` | `1 / 0 / 0.4` | 15.79 | 18.28 | +2.49 | 13.88 | 16.76 | +2.88 |
+| `radc` | `1 / 1 / 0.4` | 16.26 | 18.38 | +2.12 | 13.87 | 15.95 | +2.08 |
+| `ds2` | `2 / 0 / 0.4` | 15.75 | 17.15 | +1.40 | 13.99 | *(inv)* | — |
+| `ds2radc` | `2 / 1 / 0.4` | 16.07 | 17.16 | +1.09 | 13.84 | 15.38 | +1.54 |
+| `ds2fol2` | `2 / 0 / 0.2` | 16.16 | 16.78 | **+0.62** | 13.91 | **14.55** | **+0.64** |
+| `combo` | `2 / 1 / 0.2` | 15.70 | **16.52** | +0.82 | 14.06 | 14.68 | **+0.62** |
+
+  - `ds2fol2` cuts **75–78%** of the rain delta; `combo` achieves the fastest Forest Rain (16.52 ms, +10.7% vs `base2`, −2.09 ms vs `base1`) with Clear flat (15.70 / 14.06 ms). Visually indistinguishable in 1440p stills, though both trade slight quality (dimmer wet leaf highlights from `ForFoliage=0.2`, softer mirror metals/still water from `DownsampleFactor=2`), so they belong as **opt-in `Engine.ini` recommendations**, not forced DLL defaults.
+  - Note on Nsight Graphics `2026.4.1`: `ngfx.exe` CLI hit a `Qt6Core.dll` `0xc0000409` crash; `ngfx-capture.exe` failed `ExecuteIndirect(DISPATCH_RAYS)` readback (`8589934592` bytes) and triggered transient HDR/FSR3 tile corruption (and relaunched `steam.exe` inherited the hook until Steam was restarted).
+
 ## Reproduce it
 
 - [benchmark.md](benchmark.md) runs the scenes above and compares runs with and without the fix.
