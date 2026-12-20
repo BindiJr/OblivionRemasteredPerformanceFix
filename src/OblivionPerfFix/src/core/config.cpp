@@ -132,6 +132,8 @@ Config LoadConfig(const wchar_t* iniPath)
     if (c.lumenCardsFast < 0 || c.lumenCardsFast > 2) c.lumenCardsFast = 0;
     c.lumenBufferKeep = get(L"Fixes", L"LumenBufferKeep", c.lumenBufferKeep);
     if (c.lumenBufferKeep < 0 || c.lumenBufferKeep > 2) c.lumenBufferKeep = 0;
+    c.gpuScenePackFast = get(L"Fixes", L"GpuScenePackFast", c.gpuScenePackFast);
+    if (c.gpuScenePackFast < 0 || c.gpuScenePackFast > 2) c.gpuScenePackFast = 0;
     c.repathParallel = get(L"Fixes", L"RepathParallel", c.repathParallel);
     c.waterInfoSkip = get(L"Fixes", L"WaterInfoSkip", c.waterInfoSkip);
     c.waterInfoSpread = get(L"Fixes", L"WaterInfoSpread", c.waterInfoSpread);

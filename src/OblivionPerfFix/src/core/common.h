@@ -290,6 +290,8 @@ struct Config {
                                        // SSE-packs 32-byte primitive-group uploads in UpdateLumenMeshCards; opt-in (0 off, 1 on, 2 stats)
     int lumenBufferKeep = 0;           // LumenBufferKeep: render/lumen_buffer_keep.cpp, keeps Lumen's 4 persistent GPU buffers
                                        // at existing capacity across doors (no shrink/recreate); opt-in (0 off, 1 on, 2 stats)
+    int gpuScenePackFast = 0;          // GpuScenePackFast: render/gpuscene_pack_fast.cpp, bit-exact SSE2 replacement for
+                                       // GPUScene transform compression (exe+0x328C550 via exe+0x328C4E6); opt-in (0 off, 1 on, 2 proof)
     int waterInfoSkip = 1;             // WaterInfoSkip: render/water_info_skip.cpp, a water zone's water-info redraw skipped when its
                                        // inputs equal its last redraw's (equivalent); start-up install when != 0 (with the water-info
                                        // render's game-thread detour), then live 0/1 (lab: 2 proof)
@@ -5288,6 +5290,13 @@ void LogLumenBufferKeepStats();
 int LumenBufferKeepTestDiscover(const GameModule& game, uint32_t siteRva[4], uint32_t targetRva[2]);
 uint32_t LumenBufferKeepTestChoose(void** outBuf, uint32_t alignBytes, uint32_t requestedBytes, bool allow);
 void LumenBufferKeepTestResetPeaks();
+// render/gpuscene_pack_fast.cpp (GpuScenePackFast): bit-exact SSE2 GPUScene transform compression (exe+0x328C550)
+bool InstallGpuScenePackFast(bool beforeGameCode, int mode);  // start-up only (0 off, 1 on, 2 proof)
+void LogGpuScenePackFastStats();
+int GpuScenePackFastTestDiscover(const GameModule& game, uint32_t* callRva, uint32_t* targetRva,
+                                  const uint16_t** shaderPlatform, const uint8_t** platformInfo);
+bool GpuScenePackFastTestPack(uint8_t* out, uint32_t a1, uint32_t a2, uint32_t flags,
+                              float a5, uint32_t a6, float a7, const float* src);
 // render/buffer_floor.cpp (InstanceBufferFloor; lab also SceneBufferFloorMiB): the GPU scene instance buffer at 192 MiB at its first large need
 bool InstallBufferFloor(bool beforeGameCode, int instanceKey, bool gpuSceneKeep, const wchar_t* iniPath);  // start-up only
 uint32_t BufferFloorGrow(int kind, uint32_t use, uint32_t need);        // GpuSceneKeep: the size a growth gets
