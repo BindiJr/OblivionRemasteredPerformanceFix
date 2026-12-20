@@ -280,6 +280,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetCreateAheadLevelled(cfg.createAheadLevelled);  // CreateAheadLevelled: live
         SetCreateAheadMenuKeep(cfg.createAheadMenuKeep);  // CreateAheadMenuKeep: live
         SetCreateAheadDue(cfg.createAheadDueMs);      // CreateAheadDueMs: live
+        SetCreateAheadUncapped(cfg.createAheadUncapped);  // CreateAheadUncapped: live
         SetCellObjectPreload(cfg.cellObjectPreload);  // CellObjectPreload: no effect unless installed at start-up
         SetCellObjectPreloadRelook(cfg.cellObjectPreloadRelook);  // CellObjectPreloadRelook: live (a sub-option of CellObjectPreload)
         SetOtFrameTrim(cfg.otFrameTrim);              // OtFrameTrim: no effect unless installed at start-up
@@ -301,6 +302,7 @@ DWORD WINAPI MonitorThread(LPVOID)
                                loadPeakOnly ? 0 : cfg.uploadReleaseRampFrames,
                                loadPeakOnly ? UploadKeepLagFor(cfg.uploadMemoryKeepFrames) : 0);
         }
+        SetLumenBufferKeepAllowed(!relief.upload);
         if ((cfg.physicsFlushParallel || cfg.physicsTreeTimeSlicing) && !g_flushHooked && !g_flushTried.exchange(true))
             g_flushHooked = OPF_INSTALL("PhysicsInternalFlushParallel", InstallPhysicsFlush(false));  // switched on while the game runs (each detour is one atomic write)
         if (g_chaosFound)
@@ -325,6 +327,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetDoorDiagEarlyStream(cfg.doorDiagEarlyStream);     // diagnostic DoorDiag's experiment (no-op unless installed)
         SetFadeVtFlushSkip(cfg.fadeVtFlushSkip);             // FadeVtFlushSkip (no-op unless installed)
         SetStreamBehindLoading(cfg.streamBehindLoading);     // StreamBehindLoadingScreen: no-op unless installed at start-up
+        SetCollisionPrepareEarly(cfg.collisionPrepareEarly);
         SetUnfreezeBehindLoading(cfg.unfreezeBehindLoading); // prototype UnfreezeBehindLoadingScreen (trade-off; 0 = off)
         SetUnfreezeBehindLoadingFastTravel(cfg.unfreezeBehindLoadingFastTravel);  // ... its own hold after a fast travel (0 = the same)
         SetDrawBehindLoading(cfg.drawBehindLoading);  // DrawBehindLoadingScreen (loadreveal; public 1.3.0): live
@@ -366,6 +369,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetMapLocalCaptureInsideLater(cfg.mapLocalCaptureInsideLater);  // MapLocalCaptureInsideLater (mapinframe): live once installed
         SetMapLocalShadersAhead(cfg.mapLocalShadersAhead);  // MapLocalShadersAhead (mapinframe): live once installed
         SetCaptureShadowPool(cfg.captureShadowPoolKeep);  // CaptureShadowPoolKeep (maplocal): live once installed
+        SetLoadingShadowPool(cfg.loadingShadowPoolKeep, g_pacingHooked && !relief.shared && !relief.upload, cfg.doorDiag);
         SetCaptureFsrSkip(cfg.captureFsrCopySkip);        // CaptureFsrCopySkip (maplocal3): live once installed
         SetMapCaptureAnim(cfg.mapCaptureAnimWakeFix);  // MapCaptureAnimWakeFix (menuanim): live once installed
         SetMonitorNativeCache(cfg.monitorNativeCache);  // MonitorNativeCache (dmskip): live (no-op unless MonitorNativeFromWindows is installed)
@@ -425,6 +429,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_rigSetup) SetRigSetup(cfg.rigVmHashMemo, cfg.rigLogicMapCache);  // RigVmHashMemo / RigLogicMapCache: live once installed
         if (g_npcBodies) SetNpcBodiesOneLock(cfg.npcBodiesOneLock);  // NpcBodiesOneLock: live once installed
         SetDfAtlasKeep(relief.shared && cfg.dfAtlasKeep ? 2 : cfg.dfAtlasKeep);  // DfAtlasKeep: live once installed (no-op otherwise)
+        SetDfAtlasStartPeak(cfg.dfAtlasStartPeak, !relief.shared && !relief.upload);
         SetDfSceneKeep(relief.shared ? 0 : cfg.dfObjectBufferKeep, relief.shared || relief.osCache ? 0 : cfg.dfMappingReserve,
                        cfg.dfAddSpread, cfg.dfAddSpreadBudget, cfg.dfAddSpreadNearM);  // S-087 keys: live once installed (no-op otherwise)
         SetRtSceneKeep(relief.shared && cfg.rtSceneBufferKeep ? 2 : cfg.rtSceneBufferKeep);  // RtSceneBufferKeep: live once installed (no-op otherwise); 2 = the game's way
@@ -450,6 +455,8 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_busyWaitFound) SetBusyWaitFlagCheck(cfg.busyWaitFlagCheck);
         if (g_creatureAnimFound) SetCreatureAnimPreload(cfg.creatureAnimPreload);
         if (g_gpuSceneHooked) SetGpuSceneKeepCapacityEnabled(cfg.gpuSceneKeepCapacity && !relief.shared);
+        if (g_gpuSceneHooked) SetGpuSceneAvoidPeakShrink(cfg.gpuSceneAvoidPeakShrink);
+        if (g_gpuSceneHooked) SetGpuSceneKeepFloorMB(cfg.gpuSceneKeepFloorMB, !relief.shared && !relief.upload);
         SetResidencyFresh(cfg.residencyFreshNew);  // ResidencyFreshNew (live once installed)
         SetTransientHeapKeep(cfg.transientHeapKeepMB, relief.upload);                 // TransientHeapKeepMB: live once installed, the same rule
         SetScreenshotReadbackKeep(cfg.screenshotReadbackKeep != 0, relief.upload);   // ScreenshotReadbackKeep: live
@@ -500,6 +507,10 @@ DWORD WINAPI MonitorThread(LPVOID)
             StreamGranLogStats();         // StreamRegisterGranularity (no-op unless active)
             if (g_lumenNarrowHooked) LogLumenCardsNarrowStats();  // LumenCardsNarrow (no line when nothing ran)
             if (g_lumenScanHooked) LogLumenScanCullStats(false);  // LumenScanCull (no line when nothing ran; MISMATCH lines of the proof)
+            LogLumenMathAvx2Stats();       // LumenMathAvx2 mode 2 (no line when nothing ran)
+            LogLumenAddFastStats();        // LumenAddFast mode 2 (no line when nothing ran)
+            LogLumenCardsFastStats();      // LumenCardsFast mode 2 (no line when nothing ran)
+            LogLumenBufferKeepStats();     // LumenBufferKeep mode 2 (no line when nothing ran)
             LogRepathParallelStats();     // RepathParallel (no line when nothing ran)
             LogPairReleaseOnceStats();    // PairReleaseOnce (no line unless the count changed)
             if (g_rigSetup) LogRigSetupStats();
@@ -1061,6 +1072,8 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // GpuSceneKeepCapacity: installed always (the policy logs the game's own resizes too); the ini switches the keeping live.
     g_gpuSceneHooked = ApplyGpuSceneKeepCapacityFix(beforeGameCode);
     if (g_gpuSceneHooked) SetGpuSceneKeepCapacityEnabled(cfg.gpuSceneKeepCapacity);
+    if (g_gpuSceneHooked) SetGpuSceneAvoidPeakShrink(cfg.gpuSceneAvoidPeakShrink);
+    if (g_gpuSceneHooked) SetGpuSceneKeepFloorMB(cfg.gpuSceneKeepFloorMB, true);
     // CommandAllocatorTrim: installed always (it counts the allocators in flight); the ini switches the trimming live.
     g_allocTrimHooked = OPF_INSTALL("CommandAllocatorTrim", InstallAllocatorTrim(beforeGameCode));
     if (g_allocTrimHooked) {
@@ -1189,6 +1202,7 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (!g_pacingHooked) Log("[streamload] NpcCreationPacing's frame hook is not installed: not installed");
         else if (OPF_INSTALL("StreamBehindLoadingScreen", InstallStreamBehindLoading(beforeGameCode, cfg.unfreezeBehindLoading != 0))) {
             SetStreamBehindLoading(true);
+            SetCollisionPrepareEarly(cfg.collisionPrepareEarly);
             SetDrawBehindLoading(cfg.drawBehindLoading);  // DrawBehindLoadingScreen: from the first transition (then live)
         }
     } else Log("[streamload] StreamBehindLoadingScreen off in OblivionPerfFix.ini (takes a restart to switch on)");
@@ -1276,9 +1290,12 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     if (g_npcBodies) SetNpcBodiesOneLock(cfg.npcBodiesOneLock);
     // DfAtlasKeep (dfatlas): ResizeBrickAtlasIfNeeded's entry detour, start-up when != 0, then live.
     {
-        bool dfWanted = cfg.dfAtlasKeep != 0;
+        bool dfWanted = cfg.dfAtlasKeep != 0 || cfg.dfAtlasStartPeak;
         if (dfWanted) {
-            if (OPF_INSTALL("DfAtlasKeep", InstallDfAtlasKeep(beforeGameCode))) SetDfAtlasKeep(cfg.dfAtlasKeep);
+            if (OPF_INSTALL("DfAtlasKeep", InstallDfAtlasKeep(beforeGameCode))) {
+                SetDfAtlasKeep(cfg.dfAtlasKeep);
+                SetDfAtlasStartPeak(cfg.dfAtlasStartPeak, true);
+            }
         } else Log("[dfatlas] DfAtlasKeep off in OblivionPerfFix.ini (takes a restart to switch on)");
     }
     // DfObjectBufferKeep / DfMappingReserve / DfAddSpread (rasavafix, S-087): call-site hooks in the render thread's
@@ -1744,6 +1761,7 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
             SetCreateAheadLevelled(cfg.createAheadLevelled);
             SetCreateAheadMenuKeep(cfg.createAheadMenuKeep);
             SetCreateAheadDue(cfg.createAheadDueMs);
+            SetCreateAheadUncapped(cfg.createAheadUncapped);
             if (OPF_INSTALL("CreateAhead", InstallCreateAhead(beforeGameCode))) SetCreateAhead(cfg.createAhead, cfg.createAheadSlackMs);
         }
     }
@@ -1765,6 +1783,18 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // request (identical; the idea is Epic's, UE 5.6.0); after LumenCardsNarrow (shares its lists' reset hook; without it, a
     // reset-only patch at the same site); start-up install when != 0, then live 0 / 1 / 2.
     if (OPF_INSTALL("LumenScanCull", InstallLumenScanCull(beforeGameCode, cfg.lumenScanCull))) g_lumenScanHooked = true;
+    // LumenMathAvx2: pure-AVX2 (no FMA) FMatrix44d*FMatrix44d and FBox3f::TransformBy inside UpdateLumenScenePrimitives
+    // (bit-identical, opt-in default 0, start-up only; runtime AVX2 check).
+    OPF_INSTALL("LumenMathAvx2", InstallLumenMathAvx2(beforeGameCode, cfg.lumenMathAvx2));
+    // LumenAddFast: fused/batched AVX2 replacement for UpdateLumenScenePrimitives' per-instance loop
+    // (0x1F978A3..0x1F97E7E). Must install after LumenKeepArrayCapacity so ResizeGrow points through LumenGroupsPrior.
+    OPF_INSTALL("LumenAddFast", InstallLumenAddFast(beforeGameCode, cfg.lumenAddFast));
+    // LumenCardsFast: faster mapping (drops per-instance 4-byte memcpy) + SSE primitive-group upload loops in
+    // UpdateLumenMeshCards (0x1F42820 / 0x1F41EF0). Must install after LumenCardsNarrow (reads 0x1F42820 at discovery).
+    OPF_INSTALL("LumenCardsFast", InstallLumenCardsFast(beforeGameCode, cfg.lumenCardsFast));
+    // LumenBufferKeep: keeps Lumen's 4 persistent GPU buffers (PrimitiveGroup, MeshCards, Heightfield,
+    // SceneInstanceIndexToMeshCardsIndexBuffer) from shrinking/reallocating across interior <-> exterior doors.
+    OPF_INSTALL("LumenBufferKeep", InstallLumenBufferKeep(beforeGameCode, cfg.lumenBufferKeep));
     // PowerAttackAnimKeep (humananim): the old engine's animation release leaves a power-attack file in its map at count 0
     // when the last holder lets go (8 bytes in the release's tail); start-up install when != 0 (lab: always), then live.
     OPF_INSTALL("PowerAttackAnimKeep", InstallPowerAttackAnimKeep(beforeGameCode, cfg.powerAttackAnimKeep));
@@ -1902,7 +1932,7 @@ struct OBSEPluginVersionData {
 extern "C" {
 __declspec(dllexport) OBSEPluginVersionData OBSEPlugin_Version = {
     OBSEPluginVersionData::kVersion,
-    0x020002,  // plugin version 2.0.2
+    0x020005,  // plugin version 2.0.5
     "OblivionPerfFix",
     "OblivionPerfFix",
     // Addresses come from byte-pattern scans and we use no OBSE game structures,

@@ -380,6 +380,14 @@ foreach ($run in @($baseRuns) + @($testRuns)) {
 }
 $winKnown = @($winRuns.Keys | Where-Object { $_ -ne 'not recorded' })
 $mixedWindow = $winKnown.Count -gt 1
+$captureProblems = @(@($baseRuns) + @($testRuns) | ForEach-Object { $_.R.sessions } |
+    Where-Object { $_.kind -eq 'perf' } | ForEach-Object { $_.scenes } |
+    Where-Object { $_.captureCheck.status -in 'invalid','suspect','multiple' })
+if ($captureProblems.Count) {
+    $excluded = @($captureProblems | ForEach-Object id | Sort-Object -Unique)
+    foreach ($id in $excluded) { $bs.Remove($id); $ts.Remove($id) }
+    $md.Add("| **Timing check failed** | Omitted $($excluded -join ', ') due to missing data or unusual present counts. Check individual reports and repeat with frame generation off. |")
+}
 $winUnit = { param($k) if ($k -eq 'not recorded') { $k } else { "$k (client area)" } }
 if ($winRuns.Count -eq 1) { $md.Add("| Game window size | $(& $winUnit @($winRuns.Keys)[0]), every run |") }
 else { $md.Add("| Game window size | $((@($winRuns.Keys) | ForEach-Object { "$(& $winUnit $_): $($winRuns[$_] -join ', ')" }) -join '; ') |") }
@@ -429,8 +437,8 @@ if ($doors.Count) {
     $md.Add('')
     $md.Add('## Doors and gates')
     $md.Add('')
-    $md.Add('Worst frame after arriving = the stutter as the picture comes back. Longest gap = the longest time without a new frame')
-    $md.Add('(mostly behind the loading screen). Arrival = seconds from using the door until the new place is playable.')
+    $md.Add('Arrival measures time from using the door until the benchmark detects the player at the destination.')
+    $md.Add('The loading screen may still cover the worst frame after arrival. The longest gap covers the whole transition.')
     $md.Add('')
     $md.Add('| Transition | worst frame after arriving (ms) | longest gap (ms) | arrival (s) |')
     $md.Add('|---|---|---|---|')
@@ -530,6 +538,11 @@ $leaks = Get-ChildItem $outDir -File | Select-String -Pattern @([regex]::Escape(
 if ($leaks) { $leaks | ForEach-Object { Write-Warning "personal data left in $($_.Filename):$($_.LineNumber)" }; 'REPORT-RESULT check-before-sharing'; exit 1 }
 $report
 ''
+if ($captureProblems.Count) {
+    Write-Warning "Capture data is incomplete or may include multiple presents per game tick."
+    "REPORT-RESULT not-comparable $outDir"
+    exit 2
+}
 if ($mixedWindow) {
     Write-Warning "NOT COMPARABLE: the runs were measured at different window sizes ($($winKnown -join ', ')); see the table at the top of report.md"
     "REPORT-RESULT not-comparable $outDir"

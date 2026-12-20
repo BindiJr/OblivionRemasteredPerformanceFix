@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-#define OPF_VERSION "2.0.2"
+#define OPF_VERSION "2.0.5"
 // The release label after the version (the tag is v<OPF_VERSION><OPF_RELEASE_SUFFIX>): in the log's first line and the DLL's
 // version resource (build.ps1 reads both lines; CI checks the tag against OPF_VERSION).
 #define OPF_RELEASE_SUFFIX ""
@@ -100,6 +100,7 @@ struct Config {
     bool frozenClothStretchFix = true; // FrozenClothStretchFix: a frozen cloth's LOD change keeps its pose (game bug: stretched robes)
     bool npcFadeInNoRebuild = true;    // NpcFadeInNoRebuild: a character's fade-in dither value reaches the GPU without a render-state rebuild
     bool prepareCollisionBehindLoadingScreen = true;   // PrepareCollisionBehindLoadingScreen: hand a transition's new area to physics while still frozen (A-B clean, 2026-10-05)
+    bool collisionPrepareEarly = false;  // opt-in: dispatch the same flush once streaming settles, copy only at fade
     bool editorIdLookupGuard = true;   // NameLookupCrashGuard: name lookups skip freed name-table entries instead of crashing (game bug)
     bool trapCrashGuard = true;        // TrapCrashGuard: traps drop actors that no longer exist instead of crashing (game bug)
     bool horseFadeCrashGuard = true;  // HorseFadeCrashGuard: the camera forgets a faded horse that was destroyed (game bug, #38;
@@ -281,6 +282,14 @@ struct Config {
     int lumenScanCull = 1;             // LumenScanCull: render/lumen_scan_cull.cpp, Lumen's CPU scan of its primitive groups reads only the
                                        // blocks of 64 groups that can emit a request (identical; Epic's UE 5.6.0 idea); on since 1.4.0;
                                        // start-up install when != 0, then live 0 / 1 / 2 (2 = proof)
+    int lumenMathAvx2 = 0;             // LumenMathAvx2: render/lumen_math_avx2.cpp, pure-AVX2 (no FMA) replacements for FMatrix44d*FMatrix44d
+                                       // and FBox3f::TransformBy inside UpdateLumenScenePrimitives (bit-identical); opt-in (0 off, 1 on, 2 counted)
+    int lumenAddFast = 0;              // LumenAddFast: render/lumen_add_fast.cpp, fused/batched AVX2 replacement for the per-instance
+                                       // add loop in UpdateLumenScenePrimitives (exe+0x1F978A3..0x1F97E7E); opt-in (0 off, 1 on, 2 stats)
+    int lumenCardsFast = 0;            // LumenCardsFast: render/lumen_cards_fast.cpp, eliminates 4-byte memcpy per instance and
+                                       // SSE-packs 32-byte primitive-group uploads in UpdateLumenMeshCards; opt-in (0 off, 1 on, 2 stats)
+    int lumenBufferKeep = 0;           // LumenBufferKeep: render/lumen_buffer_keep.cpp, keeps Lumen's 4 persistent GPU buffers
+                                       // at existing capacity across doors (no shrink/recreate); opt-in (0 off, 1 on, 2 stats)
     int waterInfoSkip = 1;             // WaterInfoSkip: render/water_info_skip.cpp, a water zone's water-info redraw skipped when its
                                        // inputs equal its last redraw's (equivalent); start-up install when != 0 (with the water-info
                                        // render's game-thread detour), then live 0/1 (lab: 2 proof)
@@ -456,6 +465,7 @@ struct Config {
                                        // video-memory pages made ahead (up to UploadPagesToKeep), so the clean-up gives them back; live
     int dfAtlasKeep = 0;               // DfAtlasKeep (dfatlas 2026-11-26; S-001): render/df_atlas_keep.cpp, the distance-field brick
                                        // atlas is not re-created smaller (power-of-two sizes up to BrickAtlasMaxSizeZ); start-up
+    bool dfAtlasStartPeak = false;     // Experimental: start a recreated loading-screen brick atlas at session peak Z (skips 16->32->64->128->256 ladder)
                                        // install when != 0, then live 1 keep / 0, 2 the game's way (re-creations still logged)
     int dfObjectBufferKeep = 1;        // DfObjectBufferKeep (rasavafix 2026-11-27; S-087): render/df_scene_keep.cpp, the distance-field
                                        // object data / bounds buffers kept at the session's largest power of two (identical);
@@ -645,6 +655,7 @@ struct Config {
     int menuPreviewRefreshLater = 0;   // MenuPreviewRefreshLater (mapmargin 2026-12-15; S-051; default 0 until reviewed and measured):
                                        // that last refresh at the end of the open's frame when the page does not show the character;
                                        // needs MenuPreviewRefreshOnce; live 0/1
+    int loadingShadowPoolKeep = 0;   // Experimental: 0 off, 1 hold across loading screen, 2 also reuse on DrawBehindLoadingScreen + 15 s timeout.
     int captureShadowPoolKeep = 1;     // CaptureShadowPoolKeep (maplocal 2026-12-15; S-051; default on since 2.0.2):
                                        // render/capture_shadow_pool.cpp, the world view's shadow page texture kept over a
                                        // scene capture (the local map's pictures); start-up install when != 0, then live 0/1
@@ -843,6 +854,8 @@ struct Config {
     int createAheadDueMs = 25;          // CreateAheadDueMs (gateahead 2026-11-27, S-005; public, default 0): 0 = builds only after
                                        // frames with cap slack; 18-33 = a reference noted in the row ahead may also be built after a
                                        // frame without slack when the next frame stays within this many ms with it (live)
+    int createAheadUncapped = 0;       // CreateAheadUncapped (opt-in, default 0): 1 = allow CreateAheadDueMs to schedule builds
+                                       // without a frame-rate cap using the rolling frame-work budget and existing guards (live)
     int cellObjectPreload = 1;         // CellObjectPreload (preload 2026-11-18, S-008; public, 0 until a release flips it): the
                                        // form asset and actor class of every object in a cell RowPreload loaded ahead are
                                        // requested in the background (start-up install, then live; needs CreatePreload, RowPreload)
@@ -912,6 +925,8 @@ struct Config {
     bool busyWaitFlagCheck = true;      // BusyWaitFlagCheck: a busy-waiting worker checks every task it picks up (UE 5.3 checks only the
                                         // first): tasks that must not run inside busy waits (NavmeshBuildNoBusyWait's tiles) never do; live
     bool gpuSceneKeepCapacity = true;  // GpuSceneKeepCapacity: GPU scene buffers keep their capacity instead of shrink/grow re-creations
+    bool gpuSceneAvoidPeakShrink = false;  // skip a peak reserve that an unchanged instance count would immediately shrink
+    int gpuSceneKeepFloorMB = 0;           // Experimental: hold InstanceSceneData shrink floor (MiB, 0 = off, dedicated + >=2 GiB spare)
     bool commandAllocatorTrim = true;  // CommandAllocatorTrim: D3D12 command allocator pools shrink back to recent need
     int cmdMemPregrow = 1;             // CmdMemPregrow: direct allocators pre-grown before the first world: 0 off, 1 automatic size, else the size (start-up)
     int cmdMemGiveBackHeadroomMB = 512; // not in the shipped ini: CmdMemPregrow gives back what the session has not used, once, when within this much of the budget for 3 s; 0 = never (start-up)
@@ -1367,7 +1382,9 @@ struct CollisionPrepareFixInfo {
 bool FindCollisionPrepare();                  // locate everything (no patching); false = fix unavailable
 void SetCollisionPrepareEnabled(bool enabled);  // switchable live (needs the fade-to-game hook installed)
 bool CollisionPrepareEnabled();
-bool PrepareCollisionBegin(void* world);      // game thread, before the game's fade-to-game; true = physics work dispatched
+bool TryEarlyCollision(uint8_t* lcd, void* readyWorld);  // fade_hook.cpp: recheck the loading freeze on the game thread
+bool PrepareCollisionBegin(void* world, uint8_t* lcd, uint64_t timer, bool early);
+void CancelEarlyCollision();                  // release only the early event, never touch an old world
 void PrepareCollisionEnd();                   // game thread, after the game's fade-to-game
 void LogCollisionPrepareStats();
 bool CollisionPrepareInfo(CollisionPrepareFixInfo* out);
@@ -2867,10 +2884,13 @@ struct CaptureShadowPoolSites {
     uint8_t* call = nullptr;        // the deferred renderer's call of the shadow map set-up (exe+0x1D5C07E)
     uint8_t* initialize = nullptr;  // ... its target, FVirtualShadowMapArray::Initialize (exe+0x242FB10)
     uint32_t field = 0;             // the cache manager's page texture (0xB0)
+    bool loadLayout = false;        // optional descriptor checks for LoadingShadowPoolKeep
 };
 const char* CaptureShadowPoolFind(const GameModule& game, CaptureShadowPoolSites* out);  // nullptr = all found
 bool InstallCaptureShadowPool(bool beforeGameCode);
 void SetCaptureShadowPool(int mode);
+void SetLoadingShadowPool(int mode, bool allowed, bool observe);
+bool DrawBehindLoadingScreenActive();  // stream_behind_loading.cpp: true while DrawBehindLoadingScreen cleared bDisableWorldRendering
 void CaptureShadowPoolFrameEnd();  // GT, NpcCreationPacing's frame end: a texture no world view came back for
 void LogCaptureShadowPoolStats();
 int CaptureShadowPoolTestLogic();  // self-test: the wrapper on a fake texture pool; 0 = all passed
@@ -3209,6 +3229,7 @@ void SetCreateAheadMenuKeep(int keep);              // live: CreateAheadMenuKeep
 bool CreateAheadHasKept();                          // game thread: any actor kept through a menu is still held
 bool CreateAheadIsKept(const void* actor);          // game thread: actor is one CreateAhead kept through a menu (never handed over)
 void SetCreateAheadDue(int ms);                     // live: CreateAheadDueMs (0 off; 18-33 = the target of a build after a frame without slack)
+void SetCreateAheadUncapped(int on);                // live: CreateAheadUncapped (1 = allow due builds without a frame cap)
 void CreateAheadCell(const uint8_t* cell);          // row_preload.cpp, old-engine thread: a cell loaded ahead
 void CreateAheadCreateBegin(uint32_t ref, uint32_t base);  // npc_pacing.cpp CreateExecHook, before the game's create
 bool CreateAheadCreateEnd();                        // ... after it; true = the create took an actor built ahead
@@ -3779,6 +3800,9 @@ struct GpuSceneFixInfo {
 };
 bool ApplyGpuSceneKeepCapacityFix(bool beforeGameCode);
 void SetGpuSceneKeepCapacityEnabled(bool enabled);  // switchable live
+void SetGpuSceneAvoidPeakShrink(bool enabled);
+void SetGpuSceneKeepFloorMB(int mb, bool allowed);
+void GpuSceneKeepFloorTestVram(double budgetMB, double usedMB);
 bool GpuSceneInfo(GpuSceneFixInfo* out);
 void GpuSceneTestOriginals(void* stride, void* resize);  // self-test only: fakes for the game's two functions
 // beforeGameCode: loaded from DllMain. Otherwise calls are only switched where that is one atomic write.
@@ -4207,6 +4231,7 @@ void LogDoorDiagStats();
 // (the stored pool size set back + the streaming manager's non-blocking update, once the gate is armed and loading is idle).
 struct StreamBehindLoadingInfo {
     uint8_t* gateBody = nullptr;
+    uint8_t* partitionComplete = nullptr;
     uint8_t* arm = nullptr;
     void* platformGet = nullptr;  // IPlatformFeaturesModule::Get, from the settings save's writer (save loads: their save read)
     void** cvarStatic = nullptr;
@@ -4227,6 +4252,7 @@ bool FindStreamBehindLoading(StreamBehindLoadingInfo* out);  // locate only; fal
 bool InstallStreamBehindLoading(bool beforeGameCode, bool tradeOffs);  // one entry detour (the gate-arming function); needs the fade hook
                                                             // found; tradeOffs: also UnfreezeBehindLoadingScreen's redirections
 void SetStreamBehindLoading(bool on);                       // monitor thread, live
+void SetCollisionPrepareEarly(bool on);
 void SetUnfreezeBehindLoading(int ms);                      // monitor thread, live (0 = off); prototype, trade-off
 void SetUnfreezeBehindLoadingFastTravel(int ms);            // ... its hold for fast travels (0 = UnfreezeBehindLoadingScreen's); live
 void SetDrawBehindLoading(int mode);                        // DrawBehindLoadingScreen (0 = off, 2..10 frames); monitor thread, live
@@ -5238,6 +5264,30 @@ void LumenScanCullTestCounts(uint64_t* scanned, uint64_t* skipped, uint64_t* ver
 void LumenScanCullTestDone();
 uint8_t* LumenScanCullTestStub(const void* prep, const void* original, const void* post);
 void LumenScanCullTestFreeStub(uint8_t* mem);
+// render/lumen_math_avx2.cpp (LumenMathAvx2): bit-identical AVX2 replacements for the two hot math calls in UpdateLumenScenePrimitives
+bool InstallLumenMathAvx2(bool beforeGameCode, int mode);  // start-up only (0 off, 1 on, 2 counted)
+void LogLumenMathAvx2Stats();
+bool LumenMathAvx2Supported();
+int LumenMathAvx2TestDiscover(const GameModule& game, uint32_t rva[6]);  // self-test: 1 = found (no writes)
+void LumenMathAvx2MatrixMul(double* out, const double* a, const double* b);
+float* LumenMathAvx2BoxTransform(const float* src, float* out, const double* m);
+// render/lumen_add_fast.cpp (LumenAddFast): fused/batched AVX2 replacement for exe+0x1F978A3..0x1F97E7E
+bool InstallLumenAddFast(bool beforeGameCode, int mode);  // start-up only (0 off, 1 on, 2 stats)
+void LogLumenAddFastStats();
+int LumenAddFastTestDiscover(const GameModule& game, uint32_t* entryRva, uint32_t* allocRva);
+void LumenAddFastTestFusedBox(const float* inst12, const double* primL2W, const float* srcBox, float* dstBox);
+// render/lumen_cards_fast.cpp (LumenCardsFast): faster mapping + primitive-group upload loops in UpdateLumenMeshCards
+bool InstallLumenCardsFast(bool beforeGameCode, int mode);  // start-up only (0 off, 1 on, 2 stats), after LumenCardsNarrow
+void LogLumenCardsFastStats();
+int LumenCardsFastTestDiscover(const GameModule& game, uint32_t* mapRva, uint32_t* groupRva);
+void LumenCardsFastTestPackGroup(const uint8_t* grp, int32_t idx, int32_t* scatterSlot, uint8_t* uploadSlot);
+// render/lumen_buffer_keep.cpp (LumenBufferKeep): keeps Lumen's 4 persistent GPU buffers from shrinking across doors
+bool InstallLumenBufferKeep(bool beforeGameCode, int mode);  // start-up only (0 off, 1 on, 2 stats)
+void SetLumenBufferKeepAllowed(bool allow);
+void LogLumenBufferKeepStats();
+int LumenBufferKeepTestDiscover(const GameModule& game, uint32_t siteRva[4], uint32_t targetRva[2]);
+uint32_t LumenBufferKeepTestChoose(void** outBuf, uint32_t alignBytes, uint32_t requestedBytes, bool allow);
+void LumenBufferKeepTestResetPeaks();
 // render/buffer_floor.cpp (InstanceBufferFloor; lab also SceneBufferFloorMiB): the GPU scene instance buffer at 192 MiB at its first large need
 bool InstallBufferFloor(bool beforeGameCode, int instanceKey, bool gpuSceneKeep, const wchar_t* iniPath);  // start-up only
 uint32_t BufferFloorGrow(int kind, uint32_t use, uint32_t need);        // GpuSceneKeep: the size a growth gets
@@ -5289,6 +5339,7 @@ struct DfAtlasSites {
 bool DfAtlasKeepFind(const GameModule& game, DfAtlasSites* out);  // by byte pattern; false = not found once / a check failed
 bool InstallDfAtlasKeep(bool beforeGameCode);  // entry detour (aligned 5-byte jump); start-up
 void SetDfAtlasKeep(int mode);                 // live once installed: 1 keep, 0 / 2 the game's way (re-creations logged)
+void SetDfAtlasStartPeak(bool enabled, bool allowed);
 void LogDfAtlasKeepStats();
 // render/df_scene_keep.cpp (DfObjectBufferKeep, DfMappingReserve, DfAddSpread; S-087): the distance-field scene's capacity and adds
 bool InstallDfSceneKeep(bool beforeGameCode, int bufKey, int mapKey, int spreadKey, int budget, int nearM);  // start-up only

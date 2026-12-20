@@ -916,10 +916,12 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
         frames(20, 18.0);
         c = CreateAheadTestRead();
         const bool capNo = c.dueBuilt == 11 && c.dueSkipCap > 0;
-        uncappedV = 0;
+        SetCreateAheadUncapped(1);
         frames(1, 18.0);
         c = CreateAheadTestRead();
-        Check(capNo && c.dueBuilt == 12, "createahead due: without a frame cap the key does nothing");
+        SetCreateAheadUncapped(0);
+        uncappedV = 0;
+        Check(capNo && c.dueBuilt == 12, "createahead due: without a frame cap the key does nothing unless CreateAheadUncapped=1");
         // (q) a GC purge pending: the due path builds nothing either; after it, built
         purgeFlag = 1;
         note(0x1603, formB1, 1.0f);

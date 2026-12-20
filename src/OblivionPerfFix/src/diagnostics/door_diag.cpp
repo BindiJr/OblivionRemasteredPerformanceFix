@@ -56,6 +56,11 @@ constexpr char kEnableWorldRendering[] =
 constexpr char kCurrentPlayWorld[] =
     "48 89 5C 24 08 48 8B 81 ?? ?? 00 00 33 DB 48 63 89 ?? ?? 00 00 44 8B D3 48 8D 0C C8 48 3B C1 74 ?? 4C 8B 00 48 85 D2 "
     "74 ?? 4D 8B 88 ?? ?? 00 00 4C 3B CA 74 ?? 4D 85 D2 75 ?? 41 80 38 01 75 ?? 4D 8B 90 ?? ?? 00 00 48 83 C0 08 48 3B C1 75 D1";
+// RDG direct FindFreeElement call (exe+0x26AFA9D, call exe+0x26AFAAE -> exe+0x26DC1E0), bypassing the 0x26DC760 wrapper:
+//   mov r9,rbx; lea rdx,[rbp+??]; mov r8,rax; lea rcx,[pool]; call FindFreeElementDesc
+constexpr char kRdgFindFreeCall[] = "4C 8B CB 48 8D 55 ?? 4C 8B C0 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ??";
+constexpr size_t kRdgCallPoolLea = 10, kRdgCallSite = 17;
+constexpr char kRdgFindFreePrologue[] = "48 89 5C 24 20 55 56 57 41 54 41 55 41 56 41 57";
 using PlayWorldFn = void* (*)(void* engine, void* possiblePlayWorld);
 using GameViewportFn = void* (*)(void* world);
 
@@ -64,6 +69,7 @@ using GameViewportFn = void* (*)(void* world);
 constexpr size_t kPoolElems = 0x20, kPoolCount = 0x28, kPoolMemory = 0x40, kElemRefs = 0x68;
 
 using FindFreeFn = uint64_t (*)(uint8_t* pool, void* desc, void** out, const wchar_t* name);
+using RdgFindFreeFn = void* (*)(uint8_t* pool, void** out, const uint8_t* desc, const wchar_t* name);
 using FreeAllFn = void (*)(uint8_t* pool);
 using ElemSizeFn = int32_t (*)(void* elem);
 using StreamAllFn = void (*)(void* manager, float timeLimit);
@@ -77,7 +83,10 @@ struct State {
     uint8_t* elemSize = nullptr;
     uint8_t* streamAll = nullptr;
     void** streamAllSlot = nullptr;
+    uint8_t* rdgFindCall = nullptr;
+    uint8_t* rdgFindTarget = nullptr;
     FindFreeFn origFindFree = nullptr;  // trampolines
+    RdgFindFreeFn origRdgFindFree = nullptr;
     FreeAllFn origFreeAll = nullptr;
     StreamAllFn origStreamAll = nullptr;
     std::atomic<void*> manager{nullptr};  // the streaming manager seen in a stream-all call
@@ -88,6 +97,7 @@ struct State {
     uint64_t lastFrameUs = 0, loadStartUs = 0, idleStartUs = 0;
     // counters (any thread)
     std::atomic<uint64_t> findCalls{0}, findSlow{0}, findAlloc{0}, flushes{0}, streamCalls{0};
+    std::atomic<uint64_t> rdgCalls{0}, rdgAlloc{0}, rdgSlow{0};
     // world drawing (game thread only): the viewport's bDisableWorldRendering bit, logged when it changes
     void** gEngine = nullptr;
     PlayWorldFn playWorld = nullptr;
@@ -241,6 +251,50 @@ uint64_t FindFreeHook(uint8_t* pool, void* desc, void** out, const wchar_t* name
     return result;
 }
 
+void* RdgFindFreeHook(uint8_t* pool, void** out, const uint8_t* desc, const wchar_t* name)
+{
+    int32_t memBefore = 0;
+    __try { memBefore = *reinterpret_cast<const int32_t*>(pool + kPoolMemory); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    const uint64_t t0 = NowUs();
+    void* const ret = g.origRdgFindFree(pool, out, desc, name);
+    const uint64_t t1 = NowUs();
+    g.rdgCalls.fetch_add(1, std::memory_order_relaxed);
+    int32_t memAfter = memBefore;
+    __try { memAfter = *reinterpret_cast<const int32_t*>(pool + kPoolMemory); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    const bool grew = memAfter > memBefore;
+    const bool slow = t1 - t0 >= 500;
+    if (!grew && !slow) return ret;
+    if (grew) g.rdgAlloc.fetch_add(1, std::memory_order_relaxed);
+    if (slow) g.rdgSlow.fetch_add(1, std::memory_order_relaxed);
+    char n[96];
+    Narrow(name, n, sizeof n);
+    uint64_t flags = 0;
+    uint32_t w = 0, h = 0;
+    uint16_t depth = 0, arr = 0;
+    uint8_t fmt = 0, mips = 0;
+    __try {
+        if (desc) {
+            memcpy(&flags, desc + 0x00, 8);
+            memcpy(&w, desc + 0x2C, 4);
+            memcpy(&h, desc + 0x30, 4);
+            memcpy(&depth, desc + 0x34, 2);
+            memcpy(&arr, desc + 0x36, 2);
+            fmt = desc[0x38];
+            mips = desc[0x39];
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    void* const made = out ? *out : nullptr;
+    int32_t size = 0;
+    uint32_t freeSame = 0, heldSame = 0;
+    if (grew && made) SameSize(pool, made, &size, &freeSame, &heldSame);
+    Log("[doordiag] rdg-pool %s \"%s\": %.2f ms, pool memory %+d (now %d), %ux%ux%u arr=%u fmt=%u mips=%u flags=0x%llX; "
+        "same-size pooled targets: %u free, %u held (size %d); %.0f ms after the idle loading screen began",
+        grew ? "MISS (new target)" : "slow reuse", n, (t1 - t0) / 1000.0, memAfter - memBefore, memAfter, w, h,
+        static_cast<unsigned>(depth), static_cast<unsigned>(arr), static_cast<unsigned>(fmt), static_cast<unsigned>(mips),
+        static_cast<unsigned long long>(flags), freeSame, heldSame, size, SinceIdleMs(t1));
+    return ret;
+}
+
 void FreeAllHook(uint8_t* pool)
 {
     void* const caller = _ReturnAddress();
@@ -329,6 +383,21 @@ bool Find(const GameModule& game)
                 pw, sw);
         }
     }
+    // optional RDG direct FindFreeElement call (exe+0x26AFAAE -> exe+0x26DC1E0)
+    {
+        const auto rdgHits = FindAll(game.text, ParsePattern(kRdgFindFreeCall));
+        if (rdgHits.size() == 1 && RipTarget(rdgHits[0] + kRdgCallPoolLea, 3, 7) == g.pool) {
+            uint8_t* const site = rdgHits[0] + kRdgCallSite;
+            uint8_t* const target = RipTarget(site, 1, 5);
+            if (game.text.Contains(target) && MatchesAt(target, ParsePattern(kRdgFindFreePrologue))) {
+                g.rdgFindCall = site;
+                g.rdgFindTarget = target;
+            }
+        }
+        Log("[doordiag] rdg-pool direct call: %s (call exe+0x%X, target exe+0x%X)",
+            g.rdgFindCall ? "found" : "not found (skipped)",
+            g.rdgFindCall ? Rva(g.rdgFindCall) : 0u, g.rdgFindTarget ? Rva(g.rdgFindTarget) : 0u);
+    }
     g.found = true;
     Log("[doordiag] pool exe+0x%X, flush flag exe+0x%X (now %d), free-all exe+0x%X, find-free-element exe+0x%X (%d pool call "
         "sites), element size exe+0x%X, stream-all exe+0x%X (slot exe+0x%X)", Rva(g.pool), Rva(g.flushFlag), *g.flushFlag,
@@ -375,16 +444,27 @@ bool InstallDoorDiag(bool beforeGameCode)
     memcpy(region + 0x60, g.freeAll, kPrologue);
     WriteAbsJump(region + 0x60 + kPrologue, g.freeAll + kPrologue);
     freeOrig = region + 0x60;
+    uint8_t* const rdgStub = region + 0x80;
+    if (g.rdgFindCall) WriteAbsJump(rdgStub, reinterpret_cast<const void*>(&RdgFindFreeHook));
     DWORD old;
     VirtualProtect(region, kRegion, PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), region, kRegion);
     g.origFindFree = reinterpret_cast<FindFreeFn>(findOrig);
+    g.origRdgFindFree = reinterpret_cast<RdgFindFreeFn>(g.rdgFindTarget);
     g.origFreeAll = reinterpret_cast<FreeAllFn>(freeOrig);
     g.origStreamAll = reinterpret_cast<StreamAllFn>(g.streamAll);
     if (!PatchEntry(g.findFree, region, beforeGameCode) || !PatchEntry(g.freeAll, region + 0x40, beforeGameCode) ||
         !WritePointer(g.streamAllSlot, reinterpret_cast<void*>(&StreamAllHook))) {
         Log("[doordiag] patching failed: diagnostic partly or not installed (restart the game without DoorDiag)");
         return false;
+    }
+    if (g.rdgFindCall) {
+        const int64_t rel = rdgStub - (g.rdgFindCall + 5);
+        uint8_t callPatch[5] = {0xE8};
+        const int32_t rel32 = static_cast<int32_t>(rel);
+        memcpy(callPatch + 1, &rel32, 4);
+        if (rel != rel32 || !WriteCode(g.rdgFindCall, callPatch))
+            Log("[doordiag] rdg-pool direct call redirect failed (rest of DoorDiag still active)");
     }
     g.installed = true;
     Log("[doordiag] installed: loading-screen timeline, stream-all timing, render-target pool misses and flushes");
@@ -475,11 +555,12 @@ void DoorDiagFrameEnd()
 void LogDoorDiagStats()
 {
     if (!g.installed) return;
-    Log("[doordiag] so far: find-free-element %llu calls (%llu allocating, %llu slow >= 0.5 ms), %llu pool flushes, "
-        "%llu stream-all calls",
+    Log("[doordiag] so far: find-free-element %llu calls (%llu allocating, %llu slow >= 0.5 ms), rdg-pool %llu calls "
+        "(%llu allocating, %llu slow), %llu pool flushes, %llu stream-all calls",
         static_cast<unsigned long long>(g.findCalls.load()), static_cast<unsigned long long>(g.findAlloc.load()),
-        static_cast<unsigned long long>(g.findSlow.load()), static_cast<unsigned long long>(g.flushes.load()),
-        static_cast<unsigned long long>(g.streamCalls.load()));
+        static_cast<unsigned long long>(g.findSlow.load()), static_cast<unsigned long long>(g.rdgCalls.load()),
+        static_cast<unsigned long long>(g.rdgAlloc.load()), static_cast<unsigned long long>(g.rdgSlow.load()),
+        static_cast<unsigned long long>(g.flushes.load()), static_cast<unsigned long long>(g.streamCalls.load()));
 }
 
 }  // namespace opf

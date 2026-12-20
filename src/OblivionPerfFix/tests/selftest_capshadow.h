@@ -11,11 +11,13 @@ static void CaptureShadowPoolRun(const GameModule& game)
     const char* const why = CaptureShadowPoolFind(game, &s);
     printf("  capshadow: %s\n", why ? why : "found");
     Check(!why, "capshadow: the shadow map set-up's call and the page texture's field found");
+    Check(s.loadLayout, "loadshadow: physical page descriptor getter, dimensions, layers and format");
     if (!why && game.timeDateStamp == 0xF19077A4u) {
         Check(s.call - game.base == 0x1D5C07E && s.initialize - game.base == 0x242FB10, "capshadow: call exe+0x1D5C07E, set-up exe+0x242FB10 (Steam 19115871)");
         Check(s.field == 0xB0, "capshadow: the page texture at +0xB0 of the cache");
     }
     const int logic = CaptureShadowPoolTestLogic();
     if (logic) printf("  capshadow: failed cases 0x%X\n", logic);
-    Check(logic == 0, "capshadow: the wrapper on a fake texture pool");
+    Check((logic & 0x3FFFF) == 0, "capshadow: the wrapper on a fake texture pool");
+    Check((logic >> 18) == 0, "loadshadow: preview, fade, capture, expiry, disable and budget on a fake texture pool");
 }

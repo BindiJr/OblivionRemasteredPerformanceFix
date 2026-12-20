@@ -187,7 +187,9 @@ if ($SelfTest) {
     $skip = @('src\core\main.cpp', 'src\core\proxy.cpp')
     $testRsp = Join-Path $test 'sources.rsp'
     [IO.File]::WriteAllLines($testRsp, [string[]](@('tests\selftest.cpp') + (Get-Sources $skip)))
-    Invoke-BelowNormal { cmd /c "call `"$vcvars`" >nul && cd /d `"$PSScriptRoot`" && cl /nologo /MP /std:c++20 /O2 /MT /EHsc /W4 /WX /permissive- /DUNICODE /D_UNICODE $defs /Isrc\core `"@$testRsp`" /Fo`"$test\\`" /Fe`"$test\selftest.exe`" /link /DYNAMICBASE" }
+    # The hang test compares a function pointer with the start of its unwind entry. Incremental
+    # linking can put a jump thunk at that pointer when the compiler also emits debug info.
+    Invoke-BelowNormal { cmd /c "call `"$vcvars`" >nul && cd /d `"$PSScriptRoot`" && cl /nologo /MP /std:c++20 /O2 /MT /EHsc /W4 /WX /permissive- /DUNICODE /D_UNICODE $defs /Isrc\core `"@$testRsp`" /Fo`"$test\\`" /Fe`"$test\selftest.exe`" /link /DYNAMICBASE /INCREMENTAL:NO" }
     if ($LASTEXITCODE) { throw "selftest build failed ($LASTEXITCODE)" }
     Push-Location $test
     $env:OPF_SELFTEST_SRC = $PSScriptRoot  # the install-order test reads src\core\main.cpp (selftest_installorder.h)

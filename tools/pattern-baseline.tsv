@@ -1090,9 +1090,12 @@ render/bone_upload.cpp:-:939dffa62e	0	render/bone_upload.cpp:58
 render/capture_fsr_skip.cpp:kWalk:654c4dc2e3	1	render/capture_fsr_skip.cpp:32
 render/capture_fsr_skip.cpp:kCount:69990de471	1	render/capture_fsr_skip.cpp:34
 render/capture_fsr_skip.cpp:kPassConfig:26aaa8ce0c	1	render/capture_fsr_skip.cpp:40
-render/capture_shadow_pool.cpp:kCall:db6c740b12	1	render/capture_shadow_pool.cpp:47
-render/capture_shadow_pool.cpp:kPool:1d61a31756	1	render/capture_shadow_pool.cpp:50
-render/capture_shadow_pool.cpp:kDrop:ace848a9bc	2	render/capture_shadow_pool.cpp:53
+render/capture_shadow_pool.cpp:kCall:db6c740b12	1	render/capture_shadow_pool.cpp:46
+render/capture_shadow_pool.cpp:kPool:1d61a31756	1	render/capture_shadow_pool.cpp:49
+render/capture_shadow_pool.cpp:kDrop:ace848a9bc	2	render/capture_shadow_pool.cpp:52
+render/capture_shadow_pool.cpp:kExtent:94a86def58	1	render/capture_shadow_pool.cpp:57
+render/capture_shadow_pool.cpp:kLayers:55dfc40bf1	1	render/capture_shadow_pool.cpp:58
+render/capture_shadow_pool.cpp:kPageFormat:075ca0b309	1	render/capture_shadow_pool.cpp:59
 render/cloth_config.cpp:kLoopPattern:a90b16a476	1	render/cloth_config.cpp:59
 render/cloth_config.cpp:kTickPattern:07a894a236	1	render/cloth_config.cpp:66
 render/cloth_config.cpp:kClearPattern:8aa8494012	1	render/cloth_config.cpp:70

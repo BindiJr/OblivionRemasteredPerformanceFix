@@ -93,6 +93,9 @@ Sites g;
 ResizeFn g_original = nullptr;  // the trampoline (or a fake in the self-test)
 bool g_installed = false, g_searched = false;
 std::atomic<int> g_mode{0};
+std::atomic<bool> g_startPeak{false}, g_startPeakAllowed{false};
+std::atomic<uint64_t> s_startPeakHits{0};
+int (*g_loadingFn)() = &LoadingScreenNow;
 
 std::atomic<uint64_t> s_calls{0}, s_resizes{0}, s_grows{0}, s_shrinks{0}, s_keptFrames{0}, s_resizeUs{0}, s_maxUs{0};
 std::atomic<int32_t> s_lastKeptZ{0}, s_lastKeptGameZ{0};
@@ -192,7 +195,27 @@ void* Hook(uint8_t* self, void* graphBuilder, void* shaderMap)
         }
     }
     const uint64_t t0 = NowUs();
+    bool promoted = false;
+    int32_t origMaxSize = 0, gameZFirst = 0;
+    if (!tex && g_startPeak.load(std::memory_order_relaxed) && g_startPeakAllowed.load(std::memory_order_relaxed) &&
+        g_mode.load(std::memory_order_relaxed) == 1 && g.blockBricks && xy > 0 && g_loadingFn() == 1) {
+        const int32_t blockBricks = *g.blockBricks;
+        const int32_t maxZ = CvarInt(g.maxZCvar, 0);
+        const int32_t peakZ = s_peakZ.load(std::memory_order_relaxed);
+        memcpy(&origMaxSize, self + kMaxSize, 4);
+        gameZFirst = DfAtlasGameZ(origMaxSize, blockBricks, xy, maxZ);
+        if (blockBricks > 0 && gameZFirst >= 2 && IsPow2(peakZ) && peakZ > gameZFirst && peakZ <= maxZ) {
+            const int64_t num = int64_t(peakZ) * xy * xy;
+            const int32_t targetMaxSize = static_cast<int32_t>(num / blockBricks);
+            if (targetMaxSize > origMaxSize && DfAtlasGameZ(targetMaxSize, blockBricks, xy, maxZ) == peakZ) {
+                memcpy(self + kMaxSize, &targetMaxSize, 4);
+                promoted = true;
+                s_startPeakHits.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
     void* const r = g_original(self, graphBuilder, shaderMap);
+    if (promoted) memcpy(self + kMaxSize, &origMaxSize, 4);
     const uint64_t us = NowUs() - t0;
     void* const tex1 = self ? *reinterpret_cast<void**>(self + kTexture) : nullptr;
     if (tex1 != tex) {
@@ -209,7 +232,8 @@ void* Hook(uint8_t* self, void* graphBuilder, void* shaderMap)
         while (z1 > pk && !s_peakZ.compare_exchange_weak(pk, z1)) {
         }
         s_lastKeptZ.store(0, std::memory_order_relaxed);
-        LogLine(!tex ? "first" : z1 > z0 ? "grow" : z1 < z0 ? "shrink" : "same size", z0, z1, xy, t0, us);
+        LogLine(!tex ? (promoted ? "first (DfAtlasStartPeak)" : "first") : z1 > z0 ? "grow" : z1 < z0 ? "shrink" : "same size",
+                promoted ? gameZFirst : z0, z1, xy, t0, us);
     }
     return r;
 }
@@ -320,6 +344,20 @@ void SetDfAtlasKeep(int mode)
                       : "[dfatlas] DfAtlasKeep %d: the brick atlas is re-created as in the game (re-creations still logged)", mode);
 }
 
+void SetDfAtlasStartPeak(bool enabled, bool allowed)
+{
+    uint64_t used = 0, budget = 0;
+    const bool room = GameGpuMemoryKind() == GpuMemoryKind::Dedicated && LatestGameVram(&used, &budget) &&
+                      budget > used && (budget - used) >= (2048ull << 20);
+    const bool active = enabled && allowed && room;
+    const bool prevOn = g_startPeak.exchange(enabled, std::memory_order_relaxed);
+    const bool prevActive = g_startPeakAllowed.exchange(active, std::memory_order_relaxed);
+    if (g_installed && (prevOn != enabled || prevActive != active))
+        Log("[dfatlas] DfAtlasStartPeak %d (active %d, allowed %d, spare>=2GiB %d, hits %llu)",
+            int(enabled), int(active), int(allowed), int(room),
+            static_cast<unsigned long long>(s_startPeakHits.load(std::memory_order_relaxed)));
+}
+
 void LogDfAtlasKeepStats()
 {
     if (!g_installed) return;
@@ -342,12 +380,14 @@ struct FakePooled {
 };
 int g_fakeOriginal = 0, g_fakeRegister = 0;
 void* g_fakeNewTex = nullptr;
-int32_t g_fakeNewZ = 0;
+int32_t g_fakeNewZ = 0, g_fakeSeenMaxSize = 0;
+int FakeLoading() { return 1; }
 const uint8_t* FakeGetDesc(void* pooled) { return static_cast<FakePooled*>(pooled)->desc; }
 void* FakeRegister(void*, void*, uint32_t) { ++g_fakeRegister; return &g_fakeRegister; }
 void* FakeResize(uint8_t* self, void*, void*)
 {
     ++g_fakeOriginal;
+    memcpy(&g_fakeSeenMaxSize, self + kMaxSize, 4);
     if (g_fakeNewTex) {
         memcpy(self + kTexture, &g_fakeNewTex, sizeof g_fakeNewTex);
         memcpy(self + kDimZ, &g_fakeNewZ, 4);
@@ -447,6 +487,33 @@ int DfAtlasKeepTestLogic()
     setup(16, 8, 16 * 8);
     run();
     if (g_fakeOriginal != 1 || g_fakeRegister != 0) fail |= 0x200;
+    // 11: DfAtlasStartPeak promotes recreated loading-screen atlas from Z=2 to peak Z=32 and restores MaxSize afterward
+    g_mode = 1;
+    g_loadingFn = &FakeLoading;
+    g_startPeak = true;
+    g_startPeakAllowed = true;
+    s_peakZ = 32;
+    setup(16, 2, 16 * 8);
+    memset(self + kTexture, 0, 8);
+    const int32_t origMs = 2 * 128 * 128 / 16;
+    const int32_t wantMs = 32 * 128 * 128 / 16;
+    g_fakeNewTex = &tex2;
+    g_fakeNewZ = 32;
+    run();
+    int32_t afterMs = 0;
+    memcpy(&afterMs, self + kMaxSize, 4);
+    if (g_fakeOriginal != 1 || g_fakeSeenMaxSize != wantMs || afterMs != origMs) fail |= 0x400;
+    // 12: DfAtlasStartPeak skips interior (gameZ=1)
+    setup(16, 1, 16 * 8);
+    memset(self + kTexture, 0, 8);
+    const int32_t intMs = 1 * 128 * 128 / 16;
+    g_fakeNewZ = 1;
+    run();
+    if (g_fakeSeenMaxSize != intMs) fail |= 0x800;
+    g_loadingFn = &LoadingScreenNow;
+    g_startPeak = false;
+    g_startPeakAllowed = false;
+    s_peakZ = 0;
     g = saved;
     g_original = savedOrig;
     g_mode = savedMode;

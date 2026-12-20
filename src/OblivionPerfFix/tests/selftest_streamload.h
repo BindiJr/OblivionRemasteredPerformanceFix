@@ -10,6 +10,8 @@ void Run(const GameModule& game)
     if (!i.gateBody) return;
     auto rva = [&](const void* p) { return static_cast<unsigned>(static_cast<const uint8_t*>(p) - game.base); };
     Check(rva(i.gateBody) == 0x4878670, "StreamBehindLoadingScreen: fade gate at exe+0x4878670");
+    Check(i.partitionComplete && rva(i.partitionComplete) == 0x38B7BF0,
+          "CollisionPrepareEarly: world partition lookup validated, streaming complete at exe+0x38B7BF0");
     Check(i.arm && rva(i.arm) == 0x4882730, "StreamBehindLoadingScreen: gate-arming function at exe+0x4882730");
     Check(i.platformGet != nullptr, "StreamBehindLoadingScreen: the save system's getter found in the settings save's writer (save loads recognised by their save read)");
     Check(rva(i.travelPending) == 0x3864220 && rva(i.asyncLoading) == 0x8DAA2E8 && i.getWorldSlot == 0x188,

@@ -177,6 +177,7 @@ using ExecFn = void (*)(void* delegateInstance);
 using ExecIfSafeFn = bool (*)(void* delegateInstance);
 using GameViewportFn = void* (*)(void* world);
 using BoolOfFn = bool (*)(void*);
+using SubsystemFn = void* (*)(void* collection, void* type);
 using BoolFn = bool (*)();
 using GetIntFn = int32_t (*)(void* cvar);
 using SetFn = void (*)(void* cvar, const wchar_t* value, int32_t flags);
@@ -191,6 +192,15 @@ struct State {
     uint32_t getWorldSlot = 0, poolOffset = 0, poolSetOffset = 0, timerOffset = 0;
     BoolOfFn travelPending = nullptr;
     BoolFn* asyncLoading = nullptr;  // the global function pointer the gate calls
+    // CollisionPrepareEarly only. The texture path can start before the partition has finished streaming.
+    void** partitionClass = nullptr;
+    uint32_t collectionOffset = 0;
+    SubsystemFn subsystem = nullptr;
+    BoolOfFn partitionComplete = nullptr;
+    std::atomic<bool> early{false};
+    uint32_t fadesAtArm = 0;
+    uint64_t nextProbeUs = 0;
+    bool earlyTried = false;
     void** cvarStatic = nullptr;     // the loading-start handler's cached r.Streaming.PoolSize
     void** singleton = nullptr;      // the streaming manager (collection)
     uint8_t* streamAll = nullptr;
@@ -247,6 +257,7 @@ struct State {
     std::atomic<int> drawBehind{0};
     // per transition (game thread); kept apart from g.drawing (UnfreezeBehindLoadingScreen's) on purpose
     bool drawOnly = false;           // our clear of the hide bit is in effect
+    std::atomic<bool> drawOnlyActive{false};  // read by render thread (LoadingShadowPoolKeep=2)
     uint32_t* drawFlag = nullptr;    // the viewport field we changed
     uint32_t drawWritten = 0;        // the value we wrote (the game's value with the hide bit cleared)
     uint32_t drawFrames = 0;         // frames drawn so far
@@ -303,6 +314,28 @@ uint8_t* ExecByName(const char* name, const char* shape)
     return pairs == 1 ? fn : nullptr;
 }
 
+// The gate's two identical StaticClass calls, world subsystem collection and streaming-complete query.
+// Read the cached class only. A missing class/subsystem leaves the hand-off at fade, even though the
+// game's gate itself permits a missing subsystem. No extra code patches or calls to initialization code.
+bool FindPartitionQuery(const GameModule& game, uint8_t* m)
+{
+    uint8_t* const type = RipTarget(m + 17, 1, 5);
+    uint8_t* const lookup = RipTarget(m + 81, 1, 5);
+    uint8_t* const complete = RipTarget(m + 94, 1, 5);
+    if (type != RipTarget(m + 32, 1, 5) || Disp32(m + 77) != 0x840 ||
+        !game.text.Contains(type) || !game.text.Contains(lookup) || !game.text.Contains(complete) ||
+        !MatchesAt(type, ParsePattern("4C 8B DC 48 83 EC 78 48 8B 05 ?? ?? ?? ?? 48 85 C0 0F 85")) ||
+        !MatchesAt(lookup, ParsePattern("40 53 48 83 EC 20 4C 8B C2 4C 8B D2 49 C1 E8 04")) ||
+        !MatchesAt(complete, ParsePattern("48 89 5C 24 08 57 48 83 EC 30 48 8B 59 40 33 C0"))) return false;
+    uint8_t* const cached = RipTarget(type + 7, 3, 7);
+    if (!game.data.Contains(cached) || !game.data.Contains(cached + 7)) return false;
+    g.partitionClass = reinterpret_cast<void**>(cached);
+    g.collectionOffset = Disp32(m + 77);
+    g.subsystem = reinterpret_cast<SubsystemFn>(lookup);
+    g.partitionComplete = reinterpret_cast<BoolOfFn>(complete);
+    return true;
+}
+
 bool Find(const GameModule& game)
 {
     const auto gates = FindAll(game.text, ParsePattern(kGate));
@@ -321,6 +354,8 @@ bool Find(const GameModule& game)
     FadeHookSites fade{};
     if (!FadeHookInfo(&fade)) { Log("[streamload] the fade-to-game hook's layout is not available: not installed"); return false; }
     g.timerOffset = fade.timerOffset;
+    if (g.getWorldSlot != fade.getWorldSlot || !FindPartitionQuery(game, m))
+        Log("[collision] partition query not recognised: CollisionPrepareEarly unavailable, keeping fade-time dispatch");
     g.freezeFlagOffset = fade.flagOffset;
     const auto arms = FindAll(game.text, ParsePattern(kArm));
     g.arm = arms.size() == 1 ? arms[0] : nullptr;
@@ -708,6 +743,7 @@ void EndDrawOnly(const char* why)
 {
     if (!g.drawOnly) return;
     g.drawOnly = false;
+    g.drawOnlyActive.store(false, std::memory_order_release);
     bool hooked = false;
     const bool fadeRan = g_fadeCalls(&hooked) != g.drawFades;
     uint32_t v = 0;
@@ -759,6 +795,7 @@ void DrawOnlyArmReset()
 {
     EndDrawOnly("a new transition armed before the last one ended");  // no-op unless one is still in effect
     g.drawOnly = false;
+    g.drawOnlyActive.store(false, std::memory_order_release);
     g.drawFlag = nullptr;
     g.drawLcd = nullptr;
     g.drawFrames = 0;
@@ -785,6 +822,7 @@ bool DrawOnlyStart(uint32_t* flag, const uint8_t* lcd, uint64_t startUs)
     uint32_t v = 0;
     if (g.drawOnly || !flag || !ReadU32(flag, &v) || !(v & kDrawOffBit) || !WriteU32IfSame(flag, v, v & ~kDrawOffBit)) return false;
     g.drawOnly = true;
+    g.drawOnlyActive.store(true, std::memory_order_release);
     g.drawFlag = flag;
     g.drawWritten = v & ~kDrawOffBit;
     g.drawFrames = 0;
@@ -796,11 +834,43 @@ bool DrawOnlyStart(uint32_t* flag, const uint8_t* lcd, uint64_t startUs)
     return true;
 }
 
+// Game thread, bounded probes only. Leave later body registrations to the first real physics step.
+void ProbeCollision()
+{
+    if (g.earlyTried || !g.early.load(std::memory_order_relaxed) || !CollisionPrepareEnabled() ||
+        g.updates < 3 || g.tradeOffs || !g.origLoadGame || SaveLoad()) return;
+    const uint64_t now = NowUs();
+    if (now < g.nextProbeUs || now - g.startUs > 1500000) return;
+    g.nextProbeUs = now + 50000;
+    bool frozen = false;
+    if (FadeToGameCalls(nullptr) != g.fadesAtArm || !ReadLoadingFlag(g.lcd, &frozen) || !frozen ||
+        !Armed(g.lcd) || !LoadingIdle(g.lcd)) return;
+    void* world = nullptr;
+    __try {
+        void** const vt = *reinterpret_cast<void***>(g.lcd);
+        world = reinterpret_cast<void* (*)(void*)>(vt[g.getWorldSlot / 8])(g.lcd);
+        void* const type = *g.partitionClass;
+        if (!world || !type) return;
+        void* const partition = g.subsystem(static_cast<uint8_t*>(world) + g.collectionOffset, type);
+        if (!partition || !g.partitionComplete(partition)) return;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g.earlyTried = true;
+        Log("[collision] partition probe failed: leaving this transition to the fade hook");
+        return;
+    }
+    g.earlyTried = true;
+    TryEarlyCollision(g.lcd, world);
+}
+
 // The gate-arming function: the game's own work first, then remember the transition (game thread).
 uint64_t ArmHook(void* transition)
 {
     const uint64_t result = g.origArm(transition);
     if (g.on.load(std::memory_order_relaxed) && transition && transition != g.lcd) {
+        CancelEarlyCollision();
+        g.fadesAtArm = FadeToGameCalls(nullptr);
+        g.earlyTried = false;
+        g.nextProbeUs = 0;
         DrawOnlyArmReset();
         g.lcd = static_cast<uint8_t*>(transition);
         g.started = g.seenArmed = false;
@@ -827,6 +897,7 @@ bool FindStreamBehindLoading(StreamBehindLoadingInfo* out)
     if (!g.found && !Find(Game())) return false;
     if (out) {
         out->gateBody = g.gateBody;
+        out->partitionComplete = reinterpret_cast<uint8_t*>(g.partitionComplete);
         out->arm = g.arm;
         out->platformGet = reinterpret_cast<void*>(g.platformGet);
         out->cvarStatic = g.cvarStatic;
@@ -919,6 +990,16 @@ void SetStreamBehindLoading(bool on)
         Log("[streamload] StreamBehindLoadingScreen %s", on ? "on" : "off (the game waits for the textures at the fade-in, as stock)");
 }
 
+void SetCollisionPrepareEarly(bool on)
+{
+    if (!g.installed) return;
+    bool hooked = false;
+    FadeToGameCalls(&hooked);
+    on = on && hooked && g.partitionComplete && !g.tradeOffs;
+    if (g.early.exchange(on) != on)
+        Log("[collision] CollisionPrepareEarly %s", on ? "on" : "off");
+}
+
 void SetUnfreezeBehindLoading(int ms)
 {
     ms = ms < 0 ? 0 : (ms > 3000 ? 3000 : ms);
@@ -941,6 +1022,8 @@ void SetUnfreezeBehindLoadingFastTravel(int ms)
 // values up to 60 are gone; more hidden draws = more chance of one more gate tick). 1 counts as off.
 int CleanDrawBehind(int mode) { return mode < 2 ? 0 : (mode > kDrawBehindMax ? kDrawBehindMax : mode); }
 
+bool DrawBehindLoadingScreenActive() { return g.drawOnlyActive.load(std::memory_order_acquire); }
+
 void SetDrawBehindLoading(int mode)
 {
     mode = CleanDrawBehind(mode);
@@ -960,6 +1043,7 @@ void StreamBehindLoadingFrameEnd()
     if (Armed(g.lcd)) {
         g.seenArmed = true;
     } else if (g.seenArmed || NowUs() - g.armUs > kGiveUpUs) {  // fade-to-game ran (it clears the gate): done
+        CancelEarlyCollision();
         const bool saveLoad = SaveLoad();
         if (saveLoad) g.saveLoads.fetch_add(1, std::memory_order_relaxed);
         if (g.started) {
@@ -1047,6 +1131,7 @@ void StreamBehindLoadingFrameEnd()
     if (Update(mgr)) {
         g.updateUs += NowUs() - t0;
         ++g.updates;
+        ProbeCollision();
     }
 }
 

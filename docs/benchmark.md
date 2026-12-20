@@ -202,10 +202,65 @@ settings in effect and `OblivionPerfFix.log`), frame logs, screenshots and frame
   reciprocals are not the reciprocal of the mean time of the slowest 1% or 0.1% of frames, which other tools often
   report: compare lows only between tools that use the same definition, and keep shown-frame, rendered-frame and
   game-thread numbers apart.
-- **Game / Render / RHI ms**: CPU time per frame of the three main engine threads; the busiest one limits the frame
-  rate when the GPU doesn't. These move less with noise than fps does.
-- **Doors:** the worst frame after arriving (the hitch as the picture comes back), the longest gap without a frame, and
-  the time until the new place is playable.
+- **Game / Render / RHI ms** use CPU time per present. **Game Hz** uses independent game ticks on full routes or a
+  sample around a static view. The AMD worker check alone cannot rule out frame generation. Multiple presents per tick
+  can have several causes. A blank Game Hz means no reliable tick count was available for that window.
+- **Capture checks** flag missing data, reversed timestamps, missed door arrivals, unusual present counts and alternating short and long
+  intervals. Lost events invalidate every scene in the affected capture. Comparisons omit flagged scenes. An unverified
+  scene lacks an independent count. Audit older runs with `tools\Measure-BenchCapture.ps1 -CaptureDirectory <folder>`.
+  This leaves old reports unchanged.
+- **CollisionPrepareEarly** can be tested with `tools\Test-CollisionEarly.ps1` on a closed game with the proxy installed
+  and the local experimental build in `src\OblivionPerfFix\build\collision`. It temporarily swaps the proxy, runs
+  Cheydinhal off/on/off in fresh games, then repeats for two static visual references. Check the collision logs in
+  `run\` for completion at fade entry and compare the worst frame after arrival with both controls. Early completion
+  alone does not establish a speedup. The visual pass checks the two views only. NPC motion and GPU state can vary.
+- **GPU instance reserve experiment** uses the 2.0.4 test build in `src\OblivionPerfFix\build\gpu-peak` with the game
+  closed. Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\Test-CollisionEarly.ps1 -GpuPeak`.
+  The script temporarily swaps the proxy, verifies the restored INI and runs the west gate and two static views
+  off/on/off with `CollisionPrepareEarly=0` throughout. It saves the DLL log and, on performance passes, the ledger,
+  `fade-trace.txt` and `fade-summary.csv`. Check both off runs for the 12 to 192 to 48 MiB sequence and the on run
+  for an avoided peak in the same leg. Compare fade-window times and check the static image comparison. Later growth
+  can offset an initial saving. A run without the relevant request cannot demonstrate a gain.
+- **Loading shadow pool experiment** uses the 2.0.5 build in `src\OblivionPerfFix\build\shadow-load`. Close the game
+  and run `powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\Test-CollisionEarly.ps1 -ShadowPool`.
+  The proxy swap and rollback work as above. This runs the inn, chapel and west gate and checks two static views.
+  Only the middle run enables `LoadingShadowPoolKeep`. Both earlier experiments stay off.
+  In each performance capture, `fade-summary.csv` reports the first world shadow setup after fade (`InitMs`).
+  The runner combines all three tables in `run\shadow-load-<timestamp>-perf-fades.csv`.
+  `ShadowMs` sums timed physical page pool calls of at least 1 ms in the fade window. A blank means no such
+  event was recorded. These times can overlap. `PagePool` reports DoorDiag's decisions in order, including
+  calls below 1 ms. A blank means no matching physical page log line. In `Pool`, `matched` means the engine returned the offered address,
+  `owned` means the manager already held it, `miss` means another address and `none` means no offer.
+  Check for one `miss` in each control and one `reused` in B alongside the match, then compare setup time, frame-end sync and
+  the worst present against both controls. Static views do not establish correctness on the first fade frame.
+- **Shadow pool confirmation** uses the same DLL and scenes as the loading shadow experiment. Run
+  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\Test-CollisionEarly.ps1 -ShadowConfirm`
+  with the game closed. Performance and visual passes each run on/off/on (B1/A/B2). The performance
+  comparison uses A as the baseline. Each visual B is checked against A using fixed thresholds because
+  there is only one unpatched run. Check `run\shadow-confirm-<timestamp>-perf-fades.csv` for both patched
+  results per transition. `SlowestOtherTarget` and `OtherTargetMs` identify the slowest logged render target
+  call of at least 1 ms other than the physical shadow pages. These calls can overlap the shadow setup.
+  A seventh fresh game samples CPU stacks every 2 ms with the patch on. Its `fade-trace.txt` includes the
+  worst present in Chapel Square and each fade window. Check background CPU and system page-ins before
+  attributing stalls. The sampled pass is excluded from the timing comparison.
+- **Shadow worker trace** runs just one fresh game with the same patch and scenes. Run
+  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\Test-CollisionEarly.ps1 -ShadowTrace`
+  with the game closed. It includes foreground and background workers and requests a 1 ms sampling interval
+  to reduce long gaps between samples. This can consume an extra CPU core and affects timing. Use
+  `fade-trace.txt` to locate waits, then inspect the corresponding worker stacks at the same QPC times.
+  With `-Stacks`, static scenes now start sampling during settling and save a timeline and stack list under
+  `stacks\`. Verify that the interval of interest has samples before drawing conclusions.
+- **Fade trace** runs one fresh Cheydinhal pass with the installed proxy. Close the game and run
+  `powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\Trace-Fade.ps1`. The runner restores the INI.
+  `-CpuOnlyCapture` skips PresentMon display and GPU tracking to avoid missing or reversed frames in hidden runs.
+  The trace uses DoorDiag, HitchLedger and fast stack sampling. Use it to locate work, since sampling affects performance.
+  `fade-trace.txt` in the run directory lists the worst present starting from 50 ms before to 250 ms after the end of
+  the fade's texture wait. The trace also reports the game-thread frame containing the fade and the slowest overlapping
+  frame. Nested timers overlap. Log offsets locate allocation decisions approximately and do not measure their cost.
+  `tools\Measure-Fade.ps1 -RunDirectory <folder>` repeats the analysis. For an older capture without a ledger, supply
+  `-FixLog <matching DLL log>` to estimate the marker from the collision check. An unmatched leg has no timing estimate.
+- **Doors:** the worst frame after the player reaches the destination, the longest gap without a frame, and
+  the time to detect arrival. The benchmark can detect arrival before the fade begins.
 - **worst ms, hitches, hitch ms:** the slowest frame, the number of hitches and the time they took; for flights and
   walks this is the stutter while travelling.
 - **Noise:** two identical runs differ by up to about 10% (NPCs move; with `-NoPin` the weather differs too). Compare

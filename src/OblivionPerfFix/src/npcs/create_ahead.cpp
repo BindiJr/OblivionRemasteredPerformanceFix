@@ -265,6 +265,7 @@ struct State {
     std::atomic<int> pool{0};  // CreateAheadPool (0 = kMaxHeld, no eviction of idle spares)
     std::atomic<int> levelled{0};  // CreateAheadLevelled (1: run-time references already made, found in the cells ahead)
     std::atomic<int> dueUs{0};     // CreateAheadDueMs (gateahead) in us; 0 = off
+    std::atomic<int> dueUncapped{0};  // CreateAheadUncapped: 1 = allow due builds without a frame-rate cap
     std::atomic<int> menuKeep{0};  // CreateAheadMenuKeep (dlgclose2): 1 = held actors are not destroyed at a menu / conversation
     int keepWait = 0;              // playing frames left before a kept actor may be destroyed (the frames right after a close)
     double keepCloseS = 0.0;       // the first playing frame after the last menu that kept actors (0 = in a menu / none)
@@ -1283,7 +1284,7 @@ std::atomic<uint64_t>* DueGuard(double now, double estMs, double* workOut, doubl
     const double edge = DueShiftLineS();
     *workOut = work;
     *edgeOut = edge;
-    if (!DueCapKnown()) return &g.dueSkipCap;  // no frame cap: CreateAhead's rules are for a capped frame (S5)
+    if (!DueCapKnown() && !g.dueUncapped.load(std::memory_order_relaxed)) return &g.dueSkipCap;  // no frame cap: opt-in via CreateAheadUncapped
     if (g.dueFrame - g.dueLastFrame < kDueGapFrames || now - g.dueLastS < kDueGapS) return &g.dueSkipGap;
     if (now - g.dueCreateS < kDueAfterCreateS) return &g.dueSkipCreate;
     if (now - g.dueShiftS < kDueAfterShiftS) return &g.dueSkipShift;
@@ -1835,6 +1836,16 @@ void SetCreateAheadDue(int ms)
     }
 }
 
+void SetCreateAheadUncapped(int on)
+{
+    const int v = on ? 1 : 0;
+    const bool changed = g.dueUncapped.exchange(v) != v;
+    if (changed && g.installed.load())
+        Log("[createahead] CreateAheadUncapped=%d: %s", v,
+            v ? "CreateAheadDueMs may schedule builds without a frame-rate cap using the rolling work budget"
+              : "CreateAheadDueMs requires a frame-rate cap");
+}
+
 void SetCreateAhead(int mode, int slackMs)
 {
     if (slackMs < 1) slackMs = 1;
@@ -1941,6 +1952,7 @@ void CreateAheadTestSetup(const CreateAheadFakes* f)
     g.pool.store(0);  // CreateAheadPool as the default (the pool test sets it itself)
     g.levelled.store(0);  // CreateAheadLevelled as the default (its test sets it itself)
     g.dueUs.store(0);     // CreateAheadDueMs as the default (its test sets it itself)
+    g.dueUncapped.store(0);  // CreateAheadUncapped as the default (its test sets it itself)
     g.menuKeep.store(0);  // CreateAheadMenuKeep as the default (its test sets it itself)
     g.keepWait = 0;
     g.keepCloseS = 0.0;
