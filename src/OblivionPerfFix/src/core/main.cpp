@@ -4,6 +4,7 @@
 //  - as an OBSE64 plugin (OBSE\Plugins\OblivionPerfFix.dll), initialised from OBSEPlugin_Load.
 // If both are installed, only the first one to load applies the fixes.
 #include "common.h"
+#include "../memory/vram_policy.h"
 
 #include <atomic>
 #include <cwchar>
@@ -180,6 +181,39 @@ DWORD WINAPI MonitorThread(LPVOID)
         bool otherUploadRelief = relief.upload;  // MemoryRelief's own (RAM short): never gated
         const bool loadPeakRelief = LoadPeakKeepsTick(cfg.loadPeakKeepsBack != 0, cfg.loadPeakKeepsBackMarginMB);
         if (loadPeakRelief) relief.upload = true;
+        // VramPolicyAuto (opt-in default 0; 1 enforce, 2 shadow log): one coherent per-tick DXGI VRAM snapshot.
+        static VramPolicy s_vramPolicy{};
+        const bool vpEnforce = cfg.vramPolicyAuto == 1;
+        if (cfg.vramPolicyAuto != 0) {
+            uint64_t vpUsedB = 0, vpBudgetB = 0;
+            const bool vpHas = LatestGameVram(&vpUsedB, &vpBudgetB);
+            VramPolicyInput vpIn{};
+            vpIn.dedicated = GameGpuMemoryKind() == GpuMemoryKind::Dedicated;
+            vpIn.hasSample = vpHas;
+            vpIn.usedMB = vpUsedB >> 20;
+            vpIn.budgetMB = vpBudgetB >> 20;
+            vpIn.memReliefShared = relief.shared;
+            vpIn.memReliefUpload = relief.upload;
+            vpIn.wantLoadingShadowPool = cfg.loadingShadowPoolKeep != 0 && g_pacingHooked;
+            vpIn.transientHeapMB = cfg.transientHeapKeepMB;
+            vpIn.wantDfAtlasStartPeak = cfg.dfAtlasStartPeak != 0;
+            vpIn.gpuPoolKeepMB = g_poolKeepHooked ? cfg.gpuPoolKeepMB : 0;
+            vpIn.gpuSceneFloorMB = g_gpuSceneHooked ? cfg.gpuSceneKeepFloorMB : 0;
+            vpIn.wantLumenBufferKeep = cfg.lumenBufferKeep != 0;
+            vpIn.wantUploadPagePreGrow = pagePreGrow;
+            s_vramPolicy = ComputeVramPolicy(vpIn, s_vramPolicy);
+            const uint64_t spareB = vpBudgetB > vpUsedB ? vpBudgetB - vpUsedB : 0;
+            const bool sp2g = vpIn.dedicated && vpHas && spareB >= (2048ull << 20);
+            const uint32_t legMask =
+                ((vpIn.wantLoadingShadowPool && sp2g && !relief.shared && !relief.upload) ? 1u : 0u) |
+                ((vpIn.transientHeapMB > 0 && !relief.upload && vpHas && spareB >= (static_cast<uint64_t>(vpIn.transientHeapMB) << 20)) ? 2u : 0u) |
+                ((vpIn.wantDfAtlasStartPeak && sp2g && !relief.shared && !relief.upload) ? 4u : 0u) |
+                ((vpIn.gpuPoolKeepMB > 0 && !relief.upload && vpHas && spareB >= (static_cast<uint64_t>(vpIn.gpuPoolKeepMB) << 20)) ? 8u : 0u) |
+                ((vpIn.gpuSceneFloorMB > 0 && sp2g && !relief.shared && !relief.upload) ? 16u : 0u) |
+                ((vpIn.wantLumenBufferKeep && !relief.upload) ? 32u : 0u) |
+                ((vpIn.wantUploadPagePreGrow && !pageTight) ? 64u : 0u);
+            LogVramPolicyIfChanged(cfg.vramPolicyAuto, s_vramPolicy, legMask);
+        }
         {
             // GPU crash report extras: pass markers once the game's device exists (lab: video memory per process)
             uint64_t vram = 0, budget = 0;
@@ -302,7 +336,7 @@ DWORD WINAPI MonitorThread(LPVOID)
                                loadPeakOnly ? 0 : cfg.uploadReleaseRampFrames,
                                loadPeakOnly ? UploadKeepLagFor(cfg.uploadMemoryKeepFrames) : 0);
         }
-        SetLumenBufferKeepAllowed(!relief.upload);
+        SetLumenBufferKeepAllowed(!relief.upload && (!vpEnforce || s_vramPolicy.lumenBufferKeep));
         if ((cfg.physicsFlushParallel || cfg.physicsTreeTimeSlicing) && !g_flushHooked && !g_flushTried.exchange(true))
             g_flushHooked = OPF_INSTALL("PhysicsInternalFlushParallel", InstallPhysicsFlush(false));  // switched on while the game runs (each detour is one atomic write)
         if (g_chaosFound)
@@ -369,7 +403,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetMapLocalCaptureInsideLater(cfg.mapLocalCaptureInsideLater);  // MapLocalCaptureInsideLater (mapinframe): live once installed
         SetMapLocalShadersAhead(cfg.mapLocalShadersAhead);  // MapLocalShadersAhead (mapinframe): live once installed
         SetCaptureShadowPool(cfg.captureShadowPoolKeep);  // CaptureShadowPoolKeep (maplocal): live once installed
-        SetLoadingShadowPool(cfg.loadingShadowPoolKeep, g_pacingHooked && !relief.shared && !relief.upload, cfg.doorDiag);
+        SetLoadingShadowPool(cfg.loadingShadowPoolKeep, g_pacingHooked && !relief.shared && !relief.upload && (!vpEnforce || s_vramPolicy.loadingShadowPool), cfg.doorDiag);
         SetCaptureFsrSkip(cfg.captureFsrCopySkip);        // CaptureFsrCopySkip (maplocal3): live once installed
         SetMapCaptureAnim(cfg.mapCaptureAnimWakeFix);  // MapCaptureAnimWakeFix (menuanim): live once installed
         SetMonitorNativeCache(cfg.monitorNativeCache);  // MonitorNativeCache (dmskip): live (no-op unless MonitorNativeFromWindows is installed)
@@ -429,7 +463,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_rigSetup) SetRigSetup(cfg.rigVmHashMemo, cfg.rigLogicMapCache);  // RigVmHashMemo / RigLogicMapCache: live once installed
         if (g_npcBodies) SetNpcBodiesOneLock(cfg.npcBodiesOneLock);  // NpcBodiesOneLock: live once installed
         SetDfAtlasKeep(relief.shared && cfg.dfAtlasKeep ? 2 : cfg.dfAtlasKeep);  // DfAtlasKeep: live once installed (no-op otherwise)
-        SetDfAtlasStartPeak(cfg.dfAtlasStartPeak, !relief.shared && !relief.upload);
+        SetDfAtlasStartPeak(cfg.dfAtlasStartPeak, !relief.shared && !relief.upload && (!vpEnforce || s_vramPolicy.dfAtlasStartPeak));
         SetDfSceneKeep(relief.shared ? 0 : cfg.dfObjectBufferKeep, relief.shared || relief.osCache ? 0 : cfg.dfMappingReserve,
                        cfg.dfAddSpread, cfg.dfAddSpreadBudget, cfg.dfAddSpreadNearM);  // S-087 keys: live once installed (no-op otherwise)
         SetRtSceneKeep(relief.shared && cfg.rtSceneBufferKeep ? 2 : cfg.rtSceneBufferKeep);  // RtSceneBufferKeep: live once installed (no-op otherwise); 2 = the game's way
@@ -456,12 +490,12 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_creatureAnimFound) SetCreatureAnimPreload(cfg.creatureAnimPreload);
         if (g_gpuSceneHooked) SetGpuSceneKeepCapacityEnabled(cfg.gpuSceneKeepCapacity && !relief.shared);
         if (g_gpuSceneHooked) SetGpuSceneAvoidPeakShrink(cfg.gpuSceneAvoidPeakShrink);
-        if (g_gpuSceneHooked) SetGpuSceneKeepFloorMB(cfg.gpuSceneKeepFloorMB, !relief.shared && !relief.upload);
+        if (g_gpuSceneHooked) SetGpuSceneKeepFloorMB(cfg.gpuSceneKeepFloorMB, !relief.shared && !relief.upload && (!vpEnforce || s_vramPolicy.gpuSceneFloor));
         SetResidencyFresh(cfg.residencyFreshNew);  // ResidencyFreshNew (live once installed)
-        SetTransientHeapKeep(cfg.transientHeapKeepMB, relief.upload);                 // TransientHeapKeepMB: live once installed, the same rule
+        SetTransientHeapKeep(cfg.transientHeapKeepMB, relief.upload || (vpEnforce && !s_vramPolicy.transientHeap));                 // TransientHeapKeepMB: live once installed, the same rule
         SetScreenshotReadbackKeep(cfg.screenshotReadbackKeep != 0, relief.upload);   // ScreenshotReadbackKeep: live
         if (g_poolKeepHooked) {  // GpuPoolKeepMB: live; MemoryRelief / VRAM tight = give back
-            const int keepNow = GpuPoolKeepBudgetNow(cfg.gpuPoolKeepMB, relief.upload);
+            const int keepNow = GpuPoolKeepBudgetNow(cfg.gpuPoolKeepMB, relief.upload || (vpEnforce && !s_vramPolicy.gpuPoolKeep));
             SetGpuPoolKeep(keepNow);
             if (g_poolSpareHooked) SetGpuPoolSpare(cfg.gpuPoolSpareAhead, keepNow, cfg.gpuPoolSpareQuietMs);  // live, inside the keep's budget
         }

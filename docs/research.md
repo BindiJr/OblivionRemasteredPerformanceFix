@@ -3145,6 +3145,13 @@ Measured on Ryzen 7 9850X3D + RTX 4070 SUPER 12 GB (driver 32.0.16.1088, build 1
   - `ds2fol2` cuts **75–78%** of the rain delta; `combo` achieves the fastest Forest Rain (16.52 ms, +10.7% vs `base2`, −2.09 ms vs `base1`) with Clear flat (15.70 / 14.06 ms). Visually indistinguishable in 1440p stills, though both trade slight quality (dimmer wet leaf highlights from `ForFoliage=0.2`, softer mirror metals/still water from `DownsampleFactor=2`), so they belong as **opt-in `Engine.ini` recommendations**, not forced DLL defaults.
   - Note on Nsight Graphics `2026.4.1`: `ngfx.exe` CLI hit a `Qt6Core.dll` `0xc0000409` crash; `ngfx-capture.exe` failed `ExecuteIndirect(DISPATCH_RAYS)` readback (`8589934592` bytes) and triggered transient HDR/FSR3 tile corruption (and relaunched `steam.exe` inherited the hook until Steam was restarted).
 
+- **`GpuScenePackFast` (`ae559e2`, `gpupack-20261219-235802`, `cheydinhal`, `profile small`, `rev=0` on all 4 runs):**
+  - Hooks the 5-byte `E8` call at `exe+0x328C4E6` (`→ exe+0x328C550`) with a bit-exact SSE2 replacement (packed `sqrtps`/`divps`, zero FMA/approx rcp, no stack cookie or 10 callee-saved XMM saves, exact `sPivot * sHand` sign for Y scale).
+  - Offline self-test: 20,009/20,009 matrices byte-exact (0 bit diffs).
+  - Live proof mode (`GpuScenePackFast=2`): **22,579,007 calls (22,579,007 fast, 0 fallback, 0 mismatches)** across ~1.04 GB of packed output. `b1`: 22,765,554 fast; `b2`: 22,133,153 fast.
+  - Reversed A-B-A (`b1, b2` vs `a`): all 6/6 door `after: fps` faster (+4.7% to +26.3%) and 5/6 `after: 1% low` better (+7.2% to +212.9%); `west-gate/exit` 81.8 → 103.3 FPS (+26.3%, worst 361.1 → 113.7 ms, hitch 1363 → 276 ms); `inn-door/enter` 180.3 → 188.8 FPS (1% low 89.6 → 134.4, hitch 50 → 0 ms); `cheydinhal-road-walk` 85.8 → 94.0 FPS (+9.6%, 1% low 38.8 → 75.7, worst 126.4 → 24.0 ms, Render/RHI/Game −6.5% / −13.5% / −13.6%); `west-road-noon` 90.3 → 99.1 FPS (+9.7%); `chapel-nave` 179.1 → 193.3 FPS (+7.9%); `>50 ms` frames 84 → 59 / 80. Caveat: `canal-noon` dipped 82.3 → 76.6 (−7.0%), `after: hitch ms` rose on 3 exits/entries, and background CPU varied slightly across runs.
+  - Fixed `DoorDiag` `rdg-pool` offsets (`cf20f38`, `+0x24/+0x28/+0x2C/+0x2E/+0x30/+0x33`) verified live: `VirtualPageTable_0` `128x64x1 fmt=28 mips=8` (`+64 KB`), `DistanceFieldBrickTexture` `1024x1024x8 fmt=3 mips=1` (`+8192 KB`), `Hair.LUT(DualScattering)` `64x64x16 fmt=10 mips=1` (`+512 KB`).
+
 ## Reproduce it
 
 - [benchmark.md](benchmark.md) runs the scenes above and compares runs with and without the fix.
