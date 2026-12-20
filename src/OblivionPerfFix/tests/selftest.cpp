@@ -638,6 +638,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_lumenadd.h"     // LumenAddFast: loop entry/exit/alloc + fused AVX2 instance box parity
 #include "selftest_lumencards.h"   // LumenCardsFast: mapping + primitive-group loops + SSE pack parity
 #include "selftest_lumenbuf.h"     // LumenBufferKeep: 4 resize call sites + keep/grow/relief logic
+#include "selftest_gpuscenepack.h" // GpuScenePackFast: call site + byte-exact SSE2 parity vs exe+0x328C550
 #include "selftest_waterinfo_skip.h"  // WaterInfoSkip: layout reads on the mapped exe, the same-input decision with fakes
 #include "selftest_waterspread.h"     // WaterInfoSpread: sites + shared zone layout on the mapped exe, the defer / merge logic with fakes
 #include "selftest_mapspread.h"       // MapPopupSpread: sites by pattern on the mapped exe, the keep / drop / reuse logic with fakes
@@ -4406,6 +4407,7 @@ int wmain(int argc, wchar_t** argv)
     ladd::Run(game);
     lcards::Run(game);
     lbuf::Run(game);
+    gpupack::Run(game);
     // RepathParallel (selftest_repath.h): discovery on the mapped exe (nothing installed), the key and hooks with fakes.
     RepathRun(game);
     // Start-up install order (selftest_installorder.h): core/main.cpp's Init installs each dependent key after its prerequisite.

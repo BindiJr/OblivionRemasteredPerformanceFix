@@ -511,6 +511,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogLumenAddFastStats();        // LumenAddFast mode 2 (no line when nothing ran)
             LogLumenCardsFastStats();      // LumenCardsFast mode 2 (no line when nothing ran)
             LogLumenBufferKeepStats();     // LumenBufferKeep mode 2 (no line when nothing ran)
+            LogGpuScenePackFastStats();    // GpuScenePackFast (no line when nothing ran)
             LogRepathParallelStats();     // RepathParallel (no line when nothing ran)
             LogPairReleaseOnceStats();    // PairReleaseOnce (no line unless the count changed)
             if (g_rigSetup) LogRigSetupStats();
@@ -1795,6 +1796,9 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // LumenBufferKeep: keeps Lumen's 4 persistent GPU buffers (PrimitiveGroup, MeshCards, Heightfield,
     // SceneInstanceIndexToMeshCardsIndexBuffer) from shrinking/reallocating across interior <-> exterior doors.
     OPF_INSTALL("LumenBufferKeep", InstallLumenBufferKeep(beforeGameCode, cfg.lumenBufferKeep));
+    // GpuScenePackFast: bit-exact SSE2 replacement for GPUScene instance transform compression (exe+0x328C550
+    // via exe+0x328C4E6). Opt-in default 0, start-up only (1 on, 2 byte-for-byte proof mode).
+    OPF_INSTALL("GpuScenePackFast", InstallGpuScenePackFast(beforeGameCode, cfg.gpuScenePackFast));
     // PowerAttackAnimKeep (humananim): the old engine's animation release leaves a power-attack file in its map at count 0
     // when the last holder lets go (8 bytes in the release's tail); start-up install when != 0 (lab: always), then live.
     OPF_INSTALL("PowerAttackAnimKeep", InstallPowerAttackAnimKeep(beforeGameCode, cfg.powerAttackAnimKeep));
