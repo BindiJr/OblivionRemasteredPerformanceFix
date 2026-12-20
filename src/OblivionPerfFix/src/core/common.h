@@ -292,6 +292,8 @@ struct Config {
                                        // at existing capacity across doors (no shrink/recreate); opt-in (0 off, 1 on, 2 stats)
     int gpuScenePackFast = 0;          // GpuScenePackFast: render/gpuscene_pack_fast.cpp, bit-exact SSE2 replacement for
                                        // GPUScene transform compression (exe+0x328C550 via exe+0x328C4E6); opt-in (0 off, 1 on, 2 proof)
+    int vramPolicyAuto = 0;            // VramPolicyAuto: memory/vram_policy.cpp, single coherent per-tick DXGI VRAM budget
+                                       // snapshot preventing double-counting across retention features (0 off, 1 enforce, 2 shadow)
     int waterInfoSkip = 1;             // WaterInfoSkip: render/water_info_skip.cpp, a water zone's water-info redraw skipped when its
                                        // inputs equal its last redraw's (equivalent); start-up install when != 0 (with the water-info
                                        // render's game-thread detour), then live 0/1 (lab: 2 proof)
